@@ -1,0 +1,32 @@
+[Unit]
+Description=amcast - Headless Apple Music HTTP/Icecast & REST/SSE Bridge
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=amcast
+Group=amcast
+Environment=AMCAST_BIND=127.0.0.1:18102
+Environment=AMCAST_CHROME_PROFILE=/var/lib/amcast/chrome-profile
+Environment=AMCAST_PULSE_SINK=apple_music
+Environment=AMCAST_BITRATE_KBPS=320
+Environment=RUST_LOG=info
+EnvironmentFile=-/etc/amcast/amcast.env
+ExecStart=/usr/local/bin/amcast
+Restart=on-failure
+RestartSec=3
+Nice=-10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=0
+MemoryLow=512M
+MemoryMax=1536M
+# Note: NoNewPrivileges=true is omitted because Google Chrome's built-in sandbox
+# requires user-namespace / setuid sandbox helper privileges on Linux.
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/amcast
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

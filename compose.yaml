@@ -1,0 +1,32 @@
+services:
+  amcast:
+    build: .
+    container_name: amcast
+    restart: unless-stopped
+    shm_size: "1gb"
+    ports:
+      # Bind strictly to loopback by default.
+      # For LAN/WireGuard exposure, set AMCAST_API_TOKEN and bind your LAN IP explicitly.
+      - "127.0.0.1:18102:18102"
+    environment:
+      AMCAST_BIND: "0.0.0.0:18102"
+      AMCAST_PUBLIC_URL: "http://127.0.0.1:18102"
+      AMCAST_API_TOKEN: "${AMCAST_API_TOKEN:?set AMCAST_API_TOKEN in .env}"
+      AMCAST_BITRATE_KBPS: "320"
+      AMCAST_NIGHTLY_HOUR: "4"
+      AMCAST_NIGHTLY_MINUTE: "30"
+      RUST_LOG: "info"
+    volumes:
+      - amcast-profile:/var/lib/amcast/chrome-profile
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: "1536m"
+    pids_limit: 256
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  amcast-profile:

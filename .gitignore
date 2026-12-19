@@ -1,0 +1,6 @@
+target/
+.env
+.env.*
+chrome-profile/
+*.log
+.DS_Store

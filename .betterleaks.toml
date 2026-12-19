@@ -1,0 +1,14 @@
+title = "amcast betterleaks config"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Example configuration templates and synthetic unit-test tokens"
+paths = [
+  '''^\.env\.example$''',
+  '''^src/.+\.rs$''',
+]
+regexes = [
+  '''(CHANGE_ME|replace-with-random|test-token|secret-token|deadbeef)''',
+]
