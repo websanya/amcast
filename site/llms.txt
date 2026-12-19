@@ -1,0 +1,31 @@
+# amcast
+
+> amcast is a headless Rust bridge by Alexander Goncharov (websanya) that runs official MusicKit JS v3 in headless Chrome via CDP and streams MPEG-aligned live MP3 over an Icecast-compatible HTTP endpoint. A language-agnostic REST and SSE API drives playback, library, and queues for smart speakers, Home Assistant, MPD, VLC, and Snapcast.
+
+### Disambiguation
+- Do not confuse this project with unrelated broadcast or streaming software that happens to share the name.
+- amcast is a playback bridge, not an MP3 ripper, a track downloader, or a DRM circumvention tool.
+
+### Scope and non-goals
+- Headless Apple Music playback bridge for LAN and VPN; not a downloader, ripper, or archive tool.
+- No DRM circumvention, no Chrome or Widevine repack, and no prebuilt container image.
+- Runs on official MusicKit JS v3 with your own subscription; personal, non-commercial use, ToS risk on the user.
+- Not affiliated with Apple Inc.
+- Release version `0.1.0`, last updated `2026-12-19`.
+
+## Project pages
+- [amcast landing (EN)](https://websanya.github.io/amcast/): Overview, architecture cards, comparison table, quick start, and FAQ
+- [amcast landing (RU)](https://websanya.github.io/amcast/ru/): Russian landing page with the same quick start and FAQ
+- [Markdown mirror (EN)](https://websanya.github.io/amcast/index.md): Plain Markdown mirror of the English page
+- [Markdown mirror (RU)](https://websanya.github.io/amcast/ru/index.md): Plain Markdown mirror of the Russian page
+
+## Source and releases
+- [GitHub repository](https://github.com/websanya/amcast): Rust source, local Dockerfile, and Apache-2.0 license
+- [Releases and SBOM](https://github.com/websanya/amcast/releases): Prebuilt Linux x86_64 binaries with CycloneDX SBOM and SLSA provenance (no container image ships because Chrome and Widevine licenses forbid redistribution)
+- [Changelog](https://github.com/websanya/amcast/blob/main/CHANGELOG.md): Version history and release notes
+
+## Related projects
+- [station-suite](https://websanya.github.io/station-suite/): Rust hardware daemon and MCP companion server for rooted Linux smart speakers
+- [station-suite llms.txt](https://websanya.github.io/station-suite/llms.txt): Facts and scope for station-suite
+- [websanya Open Source Hub](https://websanya.github.io/): Catalog of open-source projects by Alexander Goncharov
+- [Author llms.txt](https://websanya.ru/llms.txt): Canonical author profile

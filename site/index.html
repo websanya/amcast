@@ -1,0 +1,157 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'self'; form-action 'none';">
+  <meta name="color-scheme" content="light dark">
+  <meta id="meta-theme-color" name="theme-color" content="#0d1016">
+  <script src="theme-init.js"></script>
+  <title>amcast | Headless Apple Music HTTP/Icecast and REST bridge in Rust</title>
+  <meta name="description" content="Headless Rust bridge running official MusicKit JS v3 in headless Chrome via CDP, with live MP3 over Icecast-compatible HTTP and REST/SSE control for smart speakers.">
+  <link rel="canonical" href="https://websanya.github.io/amcast/">
+  <link rel="alternate" hreflang="en" href="https://websanya.github.io/amcast/">
+  <link rel="alternate" hreflang="ru" href="https://websanya.github.io/amcast/ru/">
+  <link rel="alternate" hreflang="x-default" href="https://websanya.github.io/amcast/">
+  <link rel="alternate" type="text/markdown" href="https://websanya.github.io/amcast/index.md">
+  <link rel="me" href="https://websanya.ru/">
+  <link rel="icon" href="favicon.ico" sizes="32x32">
+  <link rel="icon" type="image/png" sizes="48x48" href="favicon-48x48.png">
+  <link rel="icon" type="image/svg+xml" href="favicon.svg" sizes="any">
+  <link rel="apple-touch-icon" sizes="180x180" href="apple-touch-icon.png">
+  <link rel="manifest" href="site.webmanifest">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="websanya Open Source">
+  <meta property="og:locale" content="en_US">
+  <meta property="og:locale:alternate" content="ru_RU">
+  <meta property="og:title" content="amcast | Headless Apple Music HTTP/Icecast and REST bridge in Rust">
+  <meta property="og:description" content="Headless Rust bridge running official MusicKit JS v3 in headless Chrome via CDP, with live MP3 over Icecast-compatible HTTP and REST/SSE control for smart speakers.">
+  <meta property="og:url" content="https://websanya.github.io/amcast/">
+  <meta property="og:image" content="https://websanya.github.io/amcast/og-image.png">
+  <meta property="og:image:type" content="image/png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="amcast headless Apple Music bridge for HTTP/MP3 streaming and REST control">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="amcast | Headless Apple Music HTTP/Icecast and REST bridge in Rust">
+  <meta name="twitter:description" content="Headless Rust bridge running official MusicKit JS v3 in headless Chrome via CDP, with live MP3 over Icecast-compatible HTTP and REST/SSE control for smart speakers.">
+  <meta name="twitter:image" content="https://websanya.github.io/amcast/og-image.png">
+  <meta name="twitter:image:alt" content="amcast headless Apple Music bridge for HTTP/MP3 streaming and REST control">
+  <link rel="stylesheet" href="styles.css">
+  <script type="application/ld+json">{"@context":"https://schema.org","@graph":[{"@type":"Person","@id":"https://websanya.ru/#/schema/person/d2396e7429f1981ab0b746873ae3a117","name":"Alexander Goncharov","alternateName":["websanya","Александр Гончаров","Вебсаня"],"url":"https://websanya.ru/","sameAs":["https://github.com/websanya","https://t.me/websanya","https://habr.com/ru/users/websanya/","https://contacts.usetech.ru/websanya/"]},{"@type":"WebPage","@id":"https://websanya.github.io/amcast/#webpage","url":"https://websanya.github.io/amcast/","name":"amcast | Headless Apple Music HTTP/Icecast and REST bridge in Rust","description":"Headless Rust bridge running official MusicKit JS v3 in headless Chrome via CDP, with live MP3 over Icecast-compatible HTTP and REST/SSE control for smart speakers.","inLanguage":"en","isPartOf":{"@id":"https://websanya.github.io/#website"},"mainEntity":{"@id":"https://websanya.github.io/amcast/#software"},"primaryImageOfPage":{"@type":"ImageObject","url":"https://websanya.github.io/amcast/og-image.png"},"relatedLink":["https://websanya.github.io/station-suite/","https://websanya.ru/"],"datePublished":"2026-12-19","dateModified":"2026-12-19"},{"@type":"BreadcrumbList","@id":"https://websanya.github.io/amcast/#breadcrumb","itemListElement":[{"@type":"ListItem","position":1,"name":"websanya Open Source","item":"https://websanya.github.io/"},{"@type":"ListItem","position":2,"name":"amcast","item":"https://websanya.github.io/amcast/"}]},{"@type":["SoftwareApplication","SoftwareSourceCode"],"@id":"https://websanya.github.io/amcast/#software","name":"amcast","description":"Headless Rust bridge running official MusicKit JS v3 in headless Chrome via CDP, with live MP3 over Icecast-compatible HTTP and REST/SSE control for smart speakers.","url":"https://websanya.github.io/amcast/","codeRepository":"https://github.com/websanya/amcast","programmingLanguage":"Rust","operatingSystem":"Linux (x86_64)","applicationCategory":"MultimediaApplication","softwareVersion":"0.1.0","datePublished":"2026-12-19","dateModified":"2026-12-19","license":"https://www.apache.org/licenses/LICENSE-2.0","downloadUrl":"https://github.com/websanya/amcast","installUrl":"https://websanya.github.io/amcast/#install","softwareRequirements":"Linux with Docker, headless Chrome, and an Apple Music subscription","softwareHelp":"https://github.com/websanya/amcast/blob/main/README.md","featureList":["Headless Chrome with official MusicKit JS v3 driven via CDP","Icecast-compatible /live.mp3 with MPEG frame alignment and cut_seq","Semantic refs (mix, station, radio, replay, chart, history, mood, catalog, library) with no language binding","REST playback control with SSE events on /v1/events","Prometheus metrics on /metrics plus /healthz and /readyz probes","Nightly soft Chrome restart, Bearer auth, DNS-rebinding Host guard, local Dockerfile"],"author":{"@id":"https://websanya.ru/#/schema/person/d2396e7429f1981ab0b746873ae3a117"},"offers":{"@type":"Offer","price":"0","priceCurrency":"USD"}},{"@type":"FAQPage","@id":"https://websanya.github.io/amcast/#faq","inLanguage":"en","mainEntity":[{"@type":"Question","name":"Is this legal and does it bypass DRM?","acceptedAnswer":{"@type":"Answer","text":"No DRM circumvention happens. Playback runs through official MusicKit JS v3 with your own Apple Music subscription, and automating the web player stays an unofficial scenario for personal, non-commercial use only. The Terms of Service risk sits with you, and the project is not affiliated with Apple."}},{"@type":"Question","name":"What audio quality and latency do I get?","acceptedAnswer":{"@type":"Answer","text":"A lossy MP3 stream after a second encode, with a few seconds of buffer delay. No Lossless and no Atmos, because the browser playback path re-encodes the audio."}},{"@type":"Question","name":"Why is there no prebuilt image in GHCR?","acceptedAnswer":{"@type":"Answer","text":"Chrome and Widevine licenses forbid redistribution, so the repository ships only amcast code under Apache-2.0 plus a local Dockerfile. You build the image yourself."}},{"@type":"Question","name":"Can I expose it to the internet and download tracks?","acceptedAnswer":{"@type":"Answer","text":"No. Keep it on LAN or a VPN, one account means one stream. amcast is neither a track downloader nor a ripper, it is a playback bridge."}}]}]}</script>
+</head>
+<body>
+  <div class="wrap">
+    <header class="topbar">
+      <a class="brand" href="https://websanya.github.io/amcast/">
+        <img src="favicon.svg" alt="" width="24" height="24">
+        <span>amcast</span>
+      </a>
+      <nav class="nav-controls" aria-label="Navigation">
+        <a class="pill" href="https://websanya.github.io/">All projects</a>
+        <a class="pill" href="./" hreflang="en" lang="en" aria-current="page">EN</a>
+        <a class="pill" href="ru/" hreflang="ru" lang="ru">Русский</a>
+        <button id="theme-toggle" class="pill" type="button" data-label-dark="Dark" data-label-light="Light">Dark</button>
+      </nav>
+    </header>
+
+    <main>
+      <div class="hero">
+        <span class="eyebrow">Rust · MusicKit JS v3 · v0.1.0</span>
+        <h1>Headless Apple Music bridge for HTTP/MP3 streaming and REST control</h1>
+        <p class="lead">amcast is a standalone Rust bridge that runs official MusicKit JS v3 inside headless Chrome via CDP, streams MPEG-aligned live MP3 over HTTP/Icecast (/live.mp3), and exposes a language-agnostic REST and SSE API for smart speakers, Home Assistant, MPD, VLC, and Snapcast.</p>
+        <div class="cta-row">
+          <a class="btn primary" href="https://github.com/websanya/amcast">View on GitHub</a>
+          <a class="btn" href="#install">Quick start</a>
+        </div>
+        <p class="disclaimer">amcast does not bypass DRM and does not repack Chrome or Widevine. Playback goes through official MusicKit JS v3 with your own Apple Music subscription. Automating the web player remains an unofficial scenario for personal, non-commercial use only, the Terms of Service risk sits with you, and the project is not affiliated with Apple.</p>
+      </div>
+
+      <section aria-labelledby="sec-arch">
+        <h2 id="sec-arch">Design choices</h2>
+        <div class="grid">
+        <article class="card">
+          <h3>Headless Chrome + MusicKit JS v3 via CDP</h3>
+          <p>Runs the official MusicKit JS v3 web player inside headless Chrome over CDP (flag --headless=new), with no Xvfb and no repacked Chrome or Widevine binaries.</p>
+        </article>
+        <article class="card">
+          <h3>Icecast-compatible /live.mp3</h3>
+          <p>Serves live MP3 at /live.mp3 with MPEG frame alignment, monotonic cut_seq, and Accept-Ranges none, so MPD, VLC, Snapcast, and speakers play it as a plain stream.</p>
+        </article>
+        <article class="card">
+          <h3>Semantic refs REST API</h3>
+          <p>Targets are semantic refs such as mix:*, station:*, radio:*, replay:*, chart:*, history:*, mood:*, catalog:*, and library:*, with no language binding, so one client config works in any locale.</p>
+        </article>
+        <article class="card">
+          <h3>Playback control and SSE</h3>
+          <p>Likes, dislikes, library browsing, playlists, queue edits, and a sleep timer over REST, with live state pushed over SSE on /v1/events.</p>
+        </article>
+        <article class="card">
+          <h3>Observability</h3>
+          <p>/healthz and /readyz probes, Prometheus metrics on /metrics, and a nightly soft Chrome restart keep long sessions healthy without host reboots.</p>
+        </article>
+        <article class="card">
+          <h3>Fail-closed security</h3>
+          <p>Rust edition 2024 with unsafe_code = forbid, Bearer auth on API and stream routes, a DNS-rebinding Host guard, and a local Dockerfile that builds from source.</p>
+        </article>
+        </div>
+      </section>
+
+      <section id="compare" aria-labelledby="sec-compare">
+        <h2 id="sec-compare">How it compares</h2>
+        <table class="compare">
+          <thead>
+            <tr><th scope="col">Criterion</th><th>amcast</th><th>AirPlay</th><th>Music Assistant</th></tr>
+          </thead>
+          <tbody>
+            <tr><th scope="row">Headless Linux / no iPhone</th><td>Yes</td><td>No, needs iOS or macOS</td><td>Depends on provider</td></tr>
+            <tr><th scope="row">Stream for any player</th><td>HTTP/MP3 /live.mp3</td><td>AirPlay receivers only</td><td>MA internal stack</td></tr>
+            <tr><th scope="row">Semantic refs and REST/SSE</th><td>Yes, mix:*, station:*, replay:*</td><td>No</td><td>Internal API</td></tr>
+            <tr><th scope="row">Quality and latency</th><td>Lossy MP3, a few seconds</td><td>ALAC/AAC</td><td>Depends on source</td></tr>
+          </tbody>
+        </table>
+      </section>
+
+      <section id="install" aria-labelledby="sec-install">
+        <h2 id="sec-install">Quick start</h2>
+        <div class="code-block">
+          <button class="copy-btn" type="button" data-copy="Copy" data-copied="Copied">Copy</button>
+          <pre><code>docker build -t amcast .
+docker compose up -d
+
+curl -X POST http://127.0.0.1:18102/v1/play \
+  -H &quot;Authorization: Bearer $AMCAST_API_TOKEN&quot; \
+  -H &quot;Content-Type: application/json&quot; \
+  -d &#x27;{&quot;ref&quot;: &quot;mix:essentials&quot;}&#x27;</code></pre>
+        </div>
+      </section>
+
+      <section class="faq" aria-labelledby="sec-faq">
+        <h2 id="sec-faq">Frequently asked questions</h2>
+        <details>
+          <summary>Is this legal and does it bypass DRM?</summary>
+          <p>No DRM circumvention happens. Playback runs through official MusicKit JS v3 with your own Apple Music subscription, and automating the web player stays an unofficial scenario for personal, non-commercial use only. The Terms of Service risk sits with you, and the project is not affiliated with Apple.</p>
+        </details>
+        <details>
+          <summary>What audio quality and latency do I get?</summary>
+          <p>A lossy MP3 stream after a second encode, with a few seconds of buffer delay. No Lossless and no Atmos, because the browser playback path re-encodes the audio.</p>
+        </details>
+        <details>
+          <summary>Why is there no prebuilt image in GHCR?</summary>
+          <p>Chrome and Widevine licenses forbid redistribution, so the repository ships only amcast code under Apache-2.0 plus a local Dockerfile. You build the image yourself.</p>
+        </details>
+        <details>
+          <summary>Can I expose it to the internet and download tracks?</summary>
+          <p>No. Keep it on LAN or a VPN, one account means one stream. amcast is neither a track downloader nor a ripper, it is a playback bridge.</p>
+        </details>
+      </section>
+    </main>
+
+    <footer>
+      <span><a href="https://websanya.ru/">Alexander Goncharov (websanya)</a> · Apache-2.0</span>
+      <span><a href="https://websanya.github.io/station-suite/">Related project: station-suite</a> · <a href="https://websanya.github.io/amcast/llms.txt">llms.txt</a></span>
+    </footer>
+  </div>
+  <script src="app.js" defer></script>
+</body>
+</html>

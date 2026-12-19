@@ -1,11 +1,13 @@
 # amcast
 
+[Страница проекта](https://websanya.github.io/amcast/ru/) | [English README](README.md) ([project page](https://websanya.github.io/amcast/))
+
 Серверный мост Apple Music в HTTP/Icecast-поток и REST/SSE API поверх официального Google Chrome (`--headless=new`), Widevine CDM и MusicKit JS v3. Написан на Rust (`edition = 2024`, `unsafe_code = "forbid"`).
 
 Позволяет воспроизводить свою подписку Apple Music на Snapcast, Home Assistant, Sonos, MPD, Chromecast и умных колонках (например через `quasar-bridge`) с Linux x86_64 сервера без Android-устройства, `.wvd`-ключей и `Xvfb`.
 
 > **Дисклеймер и правила сервиса (ToS)**
-> `amcast` является неофициальным открытым проектом для личного некоммерческого использования со своей активной подпиской Apple Music. Проект не связан с Apple Inc. и не одобрен ею. Apple Music является товарным знаком Apple Inc.
+> `amcast` это неофициальный открытый проект для личного некоммерческого использования со своей активной подпиской Apple Music. Проект не связан с Apple Inc. и не одобрен ею. Apple Music товарный знак Apple Inc.
 >
 > `amcast` **не** обходит DRM, не извлекает ключи Widevine, не содержит встроенных токенов и не сохраняет аудио на диск. Воспроизведение идет исключительно внутри немодифицированного Google Chrome со штатным Widevine CDM, а звук снимается с виртуального аудиовыхода ОС (PulseAudio/PipeWire null-sink) в реальном времени. Автоматическое (headless) воспроизведение формально не предусмотрено Apple Media Services Terms and Conditions: Apple может в любой момент изменить веб-API, сбросить сессию или ограничить аккаунт. Использование на свой риск.
 

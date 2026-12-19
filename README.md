@@ -1,5 +1,7 @@
 # amcast
 
+[Project page](https://websanya.github.io/amcast/) | [Русская версия](README.ru.md) ([страница проекта](https://websanya.github.io/amcast/ru/))
+
 Headless Apple Music HTTP/Icecast audio and REST/SSE bridge powered by official Google Chrome (`--headless=new`), Widevine CDM, and MusicKit JS v3. Written in Rust (`edition = 2024`, `unsafe_code = "forbid"`).
 
 Stream your personal Apple Music subscription to Snapcast, Home Assistant, Sonos, MPD, Chromecast, or rooted smart speakers (such as `quasar-bridge`) from a Linux x86_64 server, with zero Android `.wvd` key extraction and zero `Xvfb`.

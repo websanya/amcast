@@ -52,3 +52,20 @@ jobs:
         run: |
           node --check js/musickit_runtime.js
           ! grep -rn "innerHTML" js/
+
+  site-check:
+    name: Verify GitHub Pages site
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Verify generated site, JS syntax, and zero innerHTML
+        run: |
+          python3 scripts/build-site.py --check
+          node --check site/theme-init.js
+          node --check site/app.js
+          ! grep -rn "innerHTML" site/
