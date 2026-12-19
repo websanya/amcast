@@ -1,7 +1,7 @@
 {
-  "name": "amcast",
-  "short_name": "amcast",
-  "start_url": "https://websanya.github.io/amcast/",
+  "name": "tonearm",
+  "short_name": "tonearm",
+  "start_url": "https://websanya.github.io/tonearm/",
   "display": "standalone",
   "background_color": "#0d1016",
   "theme_color": "#0d1016",

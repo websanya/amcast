@@ -19,19 +19,19 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
        > /etc/apt/sources.list.d/google-chrome.list \
     && apt-get update && apt-get install -y --no-install-recommends google-chrome-stable \
     && rm -rf /var/lib/apt/lists/* \
-    && useradd -u 10001 -m -s /usr/sbin/nologin amcast \
-    && install -d -m 0700 -o amcast -g amcast /var/lib/amcast/chrome-profile
+    && useradd -u 10001 -m -s /usr/sbin/nologin tonearm \
+    && install -d -m 0700 -o tonearm -g tonearm /var/lib/tonearm/chrome-profile
 
-COPY --from=builder /src/target/release/amcast /usr/local/bin/amcast
+COPY --from=builder /src/target/release/tonearm /usr/local/bin/tonearm
 
 USER 10001:10001
-ENV AMCAST_BIND=0.0.0.0:18102 \
-    AMCAST_CHROME_PROFILE=/var/lib/amcast/chrome-profile \
-    AMCAST_PULSE_SINK=apple_music \
+ENV TONEARM_BIND=0.0.0.0:18102 \
+    TONEARM_CHROME_PROFILE=/var/lib/tonearm/chrome-profile \
+    TONEARM_PULSE_SINK=apple_music \
     RUST_LOG=info
 
 EXPOSE 18102
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
   CMD curl -fsS http://127.0.0.1:18102/healthz || exit 1
 
-ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/amcast"]
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/tonearm"]

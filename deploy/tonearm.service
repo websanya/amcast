@@ -1,19 +1,19 @@
 [Unit]
-Description=amcast - Headless Apple Music HTTP/Icecast & REST/SSE Bridge
+Description=tonearm - Headless Apple Music HTTP/Icecast & REST/SSE Bridge
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-User=amcast
-Group=amcast
-Environment=AMCAST_BIND=127.0.0.1:18102
-Environment=AMCAST_CHROME_PROFILE=/var/lib/amcast/chrome-profile
-Environment=AMCAST_PULSE_SINK=apple_music
-Environment=AMCAST_BITRATE_KBPS=320
+User=tonearm
+Group=tonearm
+Environment=TONEARM_BIND=127.0.0.1:18102
+Environment=TONEARM_CHROME_PROFILE=/var/lib/tonearm/chrome-profile
+Environment=TONEARM_PULSE_SINK=apple_music
+Environment=TONEARM_BITRATE_KBPS=320
 Environment=RUST_LOG=info
-EnvironmentFile=-/etc/amcast/amcast.env
-ExecStart=/usr/local/bin/amcast
+EnvironmentFile=-/etc/tonearm/tonearm.env
+ExecStart=/usr/local/bin/tonearm
 Restart=on-failure
 RestartSec=3
 Nice=-10
@@ -25,7 +25,7 @@ MemoryMax=1536M
 # requires user-namespace / setuid sandbox helper privileges on Linux.
 PrivateTmp=true
 ProtectSystem=strict
-ReadWritePaths=/var/lib/amcast
+ReadWritePaths=/var/lib/tonearm
 UMask=0077
 
 [Install]

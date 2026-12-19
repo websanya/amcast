@@ -37,9 +37,9 @@ impl Default for SupervisorConfig {
     fn default() -> Self {
         Self {
             chrome_bin: None,
-            user_data_dir: PathBuf::from("/var/lib/amcast/chrome-profile"),
+            user_data_dir: PathBuf::from("/var/lib/tonearm/chrome-profile"),
             remote_debugging_port: 9222,
-            sink: "amcast".to_string(),
+            sink: "tonearm".to_string(),
             bitrate_kbps: 320,
             music_url: "https://music.apple.com/us/search".to_string(),
             musickit_js: crate::musickit::RUNTIME_JS.to_string(),
@@ -106,7 +106,7 @@ impl ChromeSupervisor {
         }
         if let Err(err) = self.start_locked(&mut state).await {
             self.teardown_locked(&mut state).await;
-            return Err(err).context("starting the amcast pipeline");
+            return Err(err).context("starting the tonearm pipeline");
         }
         Ok(())
     }
@@ -115,7 +115,7 @@ impl ChromeSupervisor {
         tracing::info!(
             sink = %self.cfg.sink,
             port = self.cfg.remote_debugging_port,
-            "starting amcast pipeline"
+            "starting tonearm pipeline"
         );
         // 1. Pulse null sink for Chrome's audio (blocking pactl off executor).
         let sink = self.cfg.sink.clone();
@@ -139,7 +139,7 @@ impl ChromeSupervisor {
         // 5. Music tab + MusicKit runtime injection.
         self.cdp.ensure_tab(&self.cfg.music_url).await?;
         self.cdp.ensure_runtime(&self.cfg.musickit_js).await?;
-        tracing::info!("amcast pipeline up");
+        tracing::info!("tonearm pipeline up");
         Ok(())
     }
 
@@ -163,7 +163,7 @@ impl ChromeSupervisor {
         let mut state = self.state.lock().await;
         self.teardown_locked(&mut state).await;
         self.bus.close_streams();
-        tracing::info!("amcast pipeline shut down");
+        tracing::info!("tonearm pipeline shut down");
     }
 
     /// Restarts Chrome softly at `hour:minute` local time every day. The

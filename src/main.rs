@@ -1,4 +1,4 @@
-//! amcast binary: wires config, the Chrome supervisor, the MusicKit service,
+//! tonearm binary: wires config, the Chrome supervisor, the MusicKit service,
 //! the watchdog and the HTTP surface together, then tears everything down in
 //! order on shutdown.
 
@@ -6,9 +6,11 @@ mod audio;
 mod cdp;
 mod config;
 mod http;
+mod mcp;
 mod musickit;
 mod refs;
 mod supervisor;
+mod voice;
 
 use std::sync::Arc;
 
@@ -81,7 +83,7 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!(
         addr = %config.bind,
         stream = %service.stream_url(),
-        "amcast listening"
+        "tonearm listening"
     );
 
     axum::serve(listener, http::router(Arc::clone(&service)))
@@ -91,7 +93,7 @@ async fn main() -> anyhow::Result<()> {
     // HTTP is down; drain the player, then the pipeline.
     service.shutdown().await;
     supervisor.shutdown().await;
-    tracing::info!("amcast stopped");
+    tracing::info!("tonearm stopped");
     Ok(())
 }
 

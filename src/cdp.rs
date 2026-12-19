@@ -110,10 +110,10 @@ impl CdpClient {
         self.eval_on(&ws, expression, timeout).await
     }
 
-    /// Makes sure `window.__amcast` exists, injecting `runtime_js` when it
+    /// Makes sure `window.__tonearm` exists, injecting `runtime_js` when it
     /// does not.
     pub async fn ensure_runtime(&self, runtime_js: &str) -> Result<()> {
-        let probe = "typeof window.__amcast === 'object' && window.__amcast && window.__amcast.__version === '1.0.1'";
+        let probe = "typeof window.__tonearm === 'object' && window.__tonearm && window.__tonearm.__version === '1.0.1'";
         let present = self
             .eval_json(probe, Duration::from_secs(15))
             .await?
@@ -122,7 +122,7 @@ impl CdpClient {
         if present {
             return Ok(());
         }
-        tracing::debug!("injecting the amcast runtime");
+        tracing::debug!("injecting the tonearm runtime");
         let script = format!("{runtime_js}\n{probe}");
         let present = self
             .eval_json(&script, Duration::from_secs(45))
@@ -132,7 +132,7 @@ impl CdpClient {
         if present {
             Ok(())
         } else {
-            bail!("runtime injection failed: window.__amcast is still missing")
+            bail!("runtime injection failed: window.__tonearm is still missing")
         }
     }
 

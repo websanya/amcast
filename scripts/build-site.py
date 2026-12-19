@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic static site, SEO, and GEO generator for amcast."""
+"""Deterministic static site, SEO, and GEO generator for tonearm."""
 
 from __future__ import annotations
 
@@ -14,9 +14,9 @@ ROOT = Path(__file__).resolve().parent.parent
 SITE = ROOT / "site"
 CHANGELOG = ROOT / "CHANGELOG.md"
 
-REPO = "amcast"
-VERSION = "0.1.0"
-RELEASE_DATE = "2026-12-19"
+REPO = "tonearm"
+VERSION = "0.2.0"
+RELEASE_DATE = "2026-12-20"
 ORIGIN = "https://websanya.github.io"
 BASE_URL = f"{ORIGIN}/{REPO}/"
 RU_URL = f"{ORIGIN}/{REPO}/ru/"
@@ -51,24 +51,24 @@ CONTENT = {
         "alt_url": RU_URL,
         "md_url": f"{BASE_URL}index.md",
         "og_image": f"{BASE_URL}og-image.png",
-        "og_alt": "amcast headless Apple Music bridge for HTTP/MP3 streaming and REST control",
-        "title": "amcast | Headless Apple Music HTTP/Icecast and REST bridge in Rust",
+        "og_alt": "tonearm headless Apple Music daemon with HTTP/MP3 stream, REST/SSE, MCP, and voice webhook",
+        "title": "tonearm | Headless Apple Music daemon in Rust (HTTP/MP3, REST, MCP)",
         "description": (
-            "Headless Rust bridge running official MusicKit JS v3 in headless Chrome via CDP, "
-            "with live MP3 over Icecast-compatible HTTP and REST/SSE control for smart speakers."
+            "Headless Rust daemon running official MusicKit JS v3 in Chrome via CDP with "
+            "Icecast-compatible /live.mp3, semantic REST/SSE, built-in MCP server, and fast voice webhook."
         ),
-        "eyebrow": f"Rust · MusicKit JS v3 · v{VERSION}",
-        "h1": "Headless Apple Music bridge for HTTP/MP3 streaming and REST control",
+        "eyebrow": f"Rust · MusicKit JS v3 · MCP · v{VERSION}",
+        "h1": "Headless Apple Music daemon for HTTP/MP3, REST, MCP, and smart speakers",
         "lead": (
-            "amcast is a standalone Rust bridge that runs official MusicKit JS v3 inside headless "
+            "tonearm is a standalone Rust daemon that runs official MusicKit JS v3 inside headless "
             "Chrome via CDP, streams MPEG-aligned live MP3 over HTTP/Icecast (/live.mp3), and "
-            "exposes a language-agnostic REST and SSE API for smart speakers, Home Assistant, MPD, "
-            "VLC, and Snapcast."
+            "exposes a language-agnostic REST/SSE API, a built-in /mcp server, and a ~100 ms "
+            "/v1/voice webhook for smart speakers, Home Assistant, Snapcast, MPD, and ESP32 receivers."
         ),
         "cta_gh": "View on GitHub",
         "cta_install": "Quick start",
         "disclaimer": (
-            "amcast does not bypass DRM and does not repack Chrome or Widevine. Playback goes "
+            "tonearm does not bypass DRM and does not repack Chrome or Widevine. Playback goes "
             "through official MusicKit JS v3 with your own Apple Music subscription. Automating "
             "the web player remains an unofficial scenario for personal, non-commercial use "
             "only, the Terms of Service risk sits with you, and the project is not affiliated "
@@ -100,9 +100,10 @@ CONTENT = {
                 "client config works in any locale.",
             ),
             (
-                "Playback control and SSE",
-                "Likes, dislikes, library browsing, playlists, queue edits, and a sleep timer "
-                "over REST, with live state pushed over SSE on /v1/events.",
+                "Built-in /mcp and /v1/voice",
+                "Streamable HTTP MCP server (/mcp with 7 tools and tonearm://now-playing) for AI "
+                "agents, plus a ~100 ms /v1/voice webhook for thin smart-speaker clients without "
+                "LLM round-trips.",
             ),
             (
                 "Observability",
@@ -111,13 +112,13 @@ CONTENT = {
             ),
             (
                 "Fail-closed security",
-                "Rust edition 2024 with unsafe_code = forbid, Bearer auth on API and stream routes, a "
-                "DNS-rebinding Host guard, and a local Dockerfile that builds from source.",
+                "Rust edition 2024 with unsafe_code = forbid, separate admin Bearer auth and "
+                "read-only stream token, Host/Origin rebinding guards, and a local Dockerfile.",
             ),
         ],
         "sec_compare": "How it compares",
         "compare_first_col": "Criterion",
-        "compare_headers": ["amcast", "AirPlay", "Music Assistant"],
+        "compare_headers": ["tonearm", "AirPlay", "Music Assistant"],
         "compare_rows": [
             ("Headless Linux / no iPhone", "Yes", "No, needs iOS or macOS", "Depends on provider"),
             ("Stream for any player", "HTTP/MP3 /live.mp3", "AirPlay receivers only", "MA internal stack"),
@@ -126,11 +127,11 @@ CONTENT = {
         ],
         "sec_install": "Quick start",
         "install_cmd": (
-            "docker build -t amcast .\n"
+            "docker build -t tonearm .\n"
             "docker compose up -d\n\n"
             "curl -X POST http://127.0.0.1:18102/v1/play \\\n"
             "  -H \"Authorization: Bearer "
-            "$AMCAST_API_TOKEN\" \\\n"
+            "$TONEARM_API_TOKEN\" \\\n"
             "  -H \"Content-Type: application/json\" \\\n"
             "  -d '{\"ref\": \"mix:essentials\"}'"
         ),
@@ -151,12 +152,12 @@ CONTENT = {
             (
                 "Why is there no prebuilt image in GHCR?",
                 "Chrome and Widevine licenses forbid redistribution, so the repository ships "
-                "only amcast code under Apache-2.0 plus a local Dockerfile. You build the image "
+                "only tonearm code under Apache-2.0 plus a local Dockerfile. You build the image "
                 "yourself.",
             ),
             (
                 "Can I expose it to the internet and download tracks?",
-                "No. Keep it on LAN or a VPN, one account means one stream. amcast is neither a "
+                "No. Keep it on LAN or a VPN, one account means one stream. tonearm is neither a "
                 "track downloader nor a ripper, it is a playback bridge.",
             ),
         ],
@@ -181,24 +182,24 @@ CONTENT = {
         "alt_url": BASE_URL,
         "md_url": f"{RU_URL}index.md",
         "og_image": f"{BASE_URL}og-image-ru.png",
-        "og_alt": "amcast, headless-мост Apple Music в HTTP/Icecast и REST на Rust",
-        "title": "amcast | Headless-мост Apple Music в HTTP/Icecast и REST на Rust",
+        "og_alt": "tonearm, headless-демон Apple Music с HTTP/MP3, REST/SSE, MCP и voice-webhook на Rust",
+        "title": "tonearm | Headless-демон Apple Music на Rust (HTTP/MP3, REST, MCP)",
         "description": (
-            "Headless-мост на Rust, который запускает официальный MusicKit JS v3 в headless "
-            "Chrome по CDP, отдает живой MP3-поток по Icecast-совместимому HTTP и управляет им "
-            "через REST и SSE."
+            "Headless-демон на Rust, запускающий официальный MusicKit JS v3 в Chrome по CDP: "
+            "поток /live.mp3, semantic REST/SSE, встроенный /mcp и быстрый /v1/voice."
         ),
-        "eyebrow": f"Rust · MusicKit JS v3 · v{VERSION}",
-        "h1": "Headless-мост Apple Music для HTTP/MP3-потока и REST-управления",
+        "eyebrow": f"Rust · MusicKit JS v3 · MCP · v{VERSION}",
+        "h1": "Headless-демон Apple Music для HTTP/MP3, REST, MCP и умных колонок",
         "lead": (
-            "amcast запускает официальный MusicKit JS v3 в headless Chrome через CDP, отдает "
-            "выровненный живой MP3-поток по HTTP/Icecast (/live.mp3) и дает REST/SSE API для "
-            "умных колонок, Home Assistant, MPD, VLC и Snapcast."
+            "tonearm запускает официальный MusicKit JS v3 в headless Chrome через CDP, отдает "
+            "выровненный живой MP3-поток по HTTP/Icecast (/live.mp3) и дает REST/SSE API, "
+            "встроенный /mcp для ИИ-агентов и быстрый /v1/voice для умных колонок, Home "
+            "Assistant, Snapcast, MPD и ESP32."
         ),
         "cta_gh": "Открыть на GitHub",
         "cta_install": "Быстрый старт",
         "disclaimer": (
-            "amcast не обходит DRM и не переупаковывает Chrome или Widevine. Воспроизведение "
+            "tonearm не обходит DRM и не переупаковывает Chrome или Widevine. Воспроизведение "
             "идет через официальный MusicKit с вашей подпиской, а автоматизация веб-плеера "
             "остается неофициальным сценарием только для личного некоммерческого использования. "
             "Риск по условиям использования Apple Music на вас, проект не связан с Apple."
@@ -230,9 +231,9 @@ CONTENT = {
                 "работает в любой локали.",
             ),
             (
-                "Управление воспроизведением и SSE",
-                "Лайки и дизлайки, библиотека, плейлисты, очередь и таймер сна через REST, "
-                "живые состояния приходят на /v1/events по SSE.",
+                "Встроенные /mcp и /v1/voice",
+                "Streamable HTTP MCP-сервер (/mcp на 7 инструментов и tonearm://now-playing) для "
+                "ИИ-агентов и быстрый /v1/voice webhook (~100 мс) для умных колонок без задержки LLM.",
             ),
             (
                 "Наблюдаемость",
@@ -241,14 +242,13 @@ CONTENT = {
             ),
             (
                 "Безопасность fail-closed",
-                "Rust edition 2024 с unsafe_code = forbid, Bearer-авторизация для API и "
-                "потока, Host-гард против DNS-rebinding и локальный Dockerfile со сборкой "
-                "из исходников.",
+                "Rust edition 2024 с unsafe_code = forbid, раздельные admin Bearer и read-only "
+                "stream-токен, защита Host/Origin от DNS-rebinding и локальный Dockerfile.",
             ),
         ],
         "sec_compare": "Сравнение",
         "compare_first_col": "Критерий",
-        "compare_headers": ["amcast", "AirPlay", "Music Assistant"],
+        "compare_headers": ["tonearm", "AirPlay", "Music Assistant"],
         "compare_rows": [
             ("Headless Linux / без iPhone", "Да", "Нет, нужен iOS или macOS", "Зависит от провайдера"),
             ("Поток для любых плееров", "HTTP/MP3 /live.mp3", "Только AirPlay-приемники", "Внутренний стек MA"),
@@ -257,11 +257,11 @@ CONTENT = {
         ],
         "sec_install": "Быстрый старт",
         "install_cmd": (
-            "docker build -t amcast .\n"
+            "docker build -t tonearm .\n"
             "docker compose up -d\n\n"
             "curl -X POST http://127.0.0.1:18102/v1/play \\\n"
             "  -H \"Authorization: Bearer "
-            "$AMCAST_API_TOKEN\" \\\n"
+            "$TONEARM_API_TOKEN\" \\\n"
             "  -H \"Content-Type: application/json\" \\\n"
             "  -d '{\"ref\": \"mix:essentials\"}'"
         ),
@@ -282,7 +282,7 @@ CONTENT = {
             (
                 "Почему нет готового образа в GHCR?",
                 "Лицензии Chrome и Widevine запрещают распространение. В репозитории только код "
-                "amcast под Apache-2.0 и локальный Dockerfile, образ вы собираете сами.",
+                "tonearm под Apache-2.0 и локальный Dockerfile, образ вы собираете сами.",
             ),
             (
                 "Можно ли выставить в интернет и скачивать треки?",
@@ -610,11 +610,11 @@ def render_sitemap() -> str:
 def render_llms() -> str:
     return f"""# {REPO}
 
-> amcast is a headless Rust bridge by Alexander Goncharov (websanya) that runs official MusicKit JS v3 in headless Chrome via CDP and streams MPEG-aligned live MP3 over an Icecast-compatible HTTP endpoint. A language-agnostic REST and SSE API drives playback, library, and queues for smart speakers, Home Assistant, MPD, VLC, and Snapcast.
+> tonearm is a headless Rust bridge by Alexander Goncharov (websanya) that runs official MusicKit JS v3 in headless Chrome via CDP and streams MPEG-aligned live MP3 over an Icecast-compatible HTTP endpoint. A language-agnostic REST and SSE API drives playback, library, and queues for smart speakers, Home Assistant, MPD, VLC, and Snapcast.
 
 ### Disambiguation
 - Do not confuse this project with unrelated broadcast or streaming software that happens to share the name.
-- amcast is a playback bridge, not an MP3 ripper, a track downloader, or a DRM circumvention tool.
+- tonearm is a playback bridge, not an MP3 ripper, a track downloader, or a DRM circumvention tool.
 
 ### Scope and non-goals
 - Headless Apple Music playback bridge for LAN and VPN; not a downloader, ripper, or archive tool.
@@ -624,8 +624,8 @@ def render_llms() -> str:
 - Release version `{VERSION}`, last updated `{RELEASE_DATE}`.
 
 ## Project pages
-- [amcast landing (EN)]({BASE_URL}): Overview, architecture cards, comparison table, quick start, and FAQ
-- [amcast landing (RU)]({RU_URL}): Russian landing page with the same quick start and FAQ
+- [tonearm landing (EN)]({BASE_URL}): Overview, architecture cards, comparison table, quick start, and FAQ
+- [tonearm landing (RU)]({RU_URL}): Russian landing page with the same quick start and FAQ
 - [Markdown mirror (EN)]({BASE_URL}index.md): Plain Markdown mirror of the English page
 - [Markdown mirror (RU)]({RU_URL}index.md): Plain Markdown mirror of the Russian page
 

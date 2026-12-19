@@ -1,12 +1,12 @@
 [package]
-name = "amcast"
-version = "0.1.0"
+name = "tonearm"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.90"
 license = "Apache-2.0"
-repository = "https://github.com/websanya/amcast"
+repository = "https://github.com/websanya/tonearm"
 authors = ["Alexander <websanya>"]
-description = "Headless Apple Music HTTP/Icecast audio & REST/SSE bridge via Chrome and MusicKit JS v3"
+description = "Headless Apple Music daemon in Rust: HTTP/Icecast MP3 stream, semantic REST/SSE, MCP server, and fast voice webhook"
 publish = false
 
 [lints.rust]
@@ -23,6 +23,7 @@ clap = { version = "4.6.10", features = ["derive", "env"] }
 futures-util = "0.3.34"
 jiff = { version = "0.2", default-features = false, features = ["std", "tz-system"] }
 nix = { version = "0.32.0", default-features = false, features = ["signal", "process"] }
+regex = "1.13.2"
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "http2"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"

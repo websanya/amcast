@@ -1,0 +1,31 @@
+name: Bug report
+description: Report a reproducible bug in tonearm
+labels: ["bug"]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: tonearm version
+      placeholder: "v0.2.0"
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: Environment (OS, arch, Chrome version, Docker or systemd)
+      placeholder: "Ubuntu 24.04 x86_64, google-chrome-stable 13x, systemd"
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Exact endpoint or voice/MCP request and expected vs actual behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Sanitized logs
+      description: Remove any tokens, cookies, or Apple account identifiers before pasting.
+      render: text

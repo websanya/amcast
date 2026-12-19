@@ -33,7 +33,7 @@ const TERMINAL_STATES: [i64; 4] = [3, 4, 5, 10];
 
 /// Failure classification shared with the HTTP layer.
 #[derive(Debug, thiserror::Error)]
-pub enum AmcastError {
+pub enum TonearmError {
     #[error("bad request: {0}")]
     BadRef(String),
     #[error("not authorized")]
@@ -183,6 +183,22 @@ impl MusicKitService {
         format!("{}/live.mp3", self.config.stream_base_url())
     }
 
+    /// Stream URL pinned to `cut_seq`. Never embeds the admin `api_token`;
+    /// only appends the dedicated read-only `stream_token` when configured.
+    pub fn stream_url_at(&self, cut_seq: u64) -> String {
+        let base = self.stream_url();
+        match self
+            .config
+            .stream_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+        {
+            Some(tok) => format!("{base}?from={cut_seq}&token={tok}"),
+            None => format!("{base}?from={cut_seq}"),
+        }
+    }
+
     /// Instant in-memory snapshot — no CDP round-trip.
     pub fn snapshot_state(&self) -> HubState {
         let mut st = self
@@ -196,17 +212,17 @@ impl MusicKitService {
 
     // ---------------------------------------------------------------- play
 
-    /// Validates the semantic ref, then drives `window.__amcast.play`.
+    /// Validates the semantic ref, then drives `window.__tonearm.play`.
     ///
     /// The sink monitor is muted before the eval so navigation churn is not
     /// broadcast; on success the bus is cut, the monitor unmuted and the hub
     /// state updated. `not_found` / `not_authorized` leave the previous track
     /// (and its state) untouched.
-    pub async fn play(&self, req: PlayRequest) -> Result<PlayResponse, AmcastError> {
+    pub async fn play(&self, req: PlayRequest) -> Result<PlayResponse, TonearmError> {
         let label = match req.ref_str.as_deref().map(str::trim) {
             Some(r) if !r.is_empty() => Some(
                 SemanticRef::parse(r)
-                    .map_err(|e| AmcastError::BadRef(e.to_string()))?
+                    .map_err(|e| TonearmError::BadRef(e.to_string()))?
                     .canonical(),
             ),
             _ => None,
@@ -217,7 +233,7 @@ impl MusicKitService {
         self.supervisor
             .ensure_started()
             .await
-            .map_err(|e| AmcastError::Other(format!("pipeline: {e}")))?;
+            .map_err(|e| TonearmError::Other(format!("pipeline: {e}")))?;
 
         // Mute the monitor *before* the eval: whatever Chrome does while it
         // navigates must not reach the stream.
@@ -261,7 +277,7 @@ impl MusicKitService {
 
         let value = match self
             .eval(
-                &format!("window.__amcast.play({params})"),
+                &format!("window.__tonearm.play({params})"),
                 Duration::from_secs(30),
             )
             .await
@@ -280,11 +296,11 @@ impl MusicKitService {
                 .unwrap_or("error");
             self.restore_mute();
             return match code {
-                "not_found" | "notfound" => Err(AmcastError::NotFound),
+                "not_found" | "notfound" => Err(TonearmError::NotFound),
                 "not_authorized" | "notauthorized" | "unauthorized" => {
-                    Err(AmcastError::NotAuthorized)
+                    Err(TonearmError::NotAuthorized)
                 }
-                other => Err(AmcastError::Other(other.to_string())),
+                other => Err(TonearmError::Other(other.to_string())),
             };
         }
 
@@ -301,16 +317,7 @@ impl MusicKitService {
             .and_then(Value::as_bool)
             .unwrap_or(false);
         let now = value.get("now").cloned().unwrap_or(Value::Null);
-        let stream_url = match self
-            .config
-            .api_token
-            .as_deref()
-            .map(str::trim)
-            .filter(|t| !t.is_empty())
-        {
-            Some(tok) => format!("{}?from={cut_seq}&token={tok}", self.stream_url()),
-            None => format!("{}?from={cut_seq}", self.stream_url()),
-        };
+        let stream_url = self.stream_url_at(cut_seq);
 
         {
             let mut st = self
@@ -349,12 +356,12 @@ impl MusicKitService {
 
     // ------------------------------------------------------------- control
 
-    /// Drives `window.__amcast.control`.
+    /// Drives `window.__tonearm.control`.
     ///
     /// pause/stop tear the local state down *first* (gen bump, sleep-timer
     /// cancel, monitor mute, stream close) and only then ask Chrome, so a
     /// late sleep timer or a dead capture can never resurrect the hub.
-    pub async fn control(&self, req: ControlRequest) -> Result<Value, AmcastError> {
+    pub async fn control(&self, req: ControlRequest) -> Result<Value, TonearmError> {
         let action = req.action.trim().to_ascii_lowercase();
         match action.as_str() {
             "pause" | "stop" => {
@@ -426,7 +433,7 @@ impl MusicKitService {
                     bus.close_streams();
                     let _ = cdp
                         .eval_json(
-                            r#"window.__amcast.control("pause", {})"#,
+                            r#"window.__tonearm.control("pause", {})"#,
                             Duration::from_secs(10),
                         )
                         .await;
@@ -460,7 +467,7 @@ impl MusicKitService {
                 self.supervisor
                     .ensure_started()
                     .await
-                    .map_err(|e| AmcastError::Other(format!("pipeline: {e}")))?;
+                    .map_err(|e| TonearmError::Other(format!("pipeline: {e}")))?;
                 set_monitor_mute(&self.config.pulse_sink, false);
                 let value = match self.call_control(&action, &req).await {
                     Ok(v) => v,
@@ -501,14 +508,14 @@ impl MusicKitService {
                 self.supervisor
                     .ensure_started()
                     .await
-                    .map_err(|e| AmcastError::Other(format!("pipeline: {e}")))?;
+                    .map_err(|e| TonearmError::Other(format!("pipeline: {e}")))?;
                 let value = self.call_control(&action, &req).await?;
                 Ok(value)
             }
             "love" => self.rate(1, true).await,
             "dislike" => self.rate(-1, true).await,
             "unrate" => self.rate(0, false).await,
-            other => Err(AmcastError::BadRef(format!("unknown action: {other}"))),
+            other => Err(TonearmError::BadRef(format!("unknown action: {other}"))),
         }
     }
 
@@ -578,44 +585,44 @@ impl MusicKitService {
 
     // -------------------------------------------------------- media queries
 
-    pub async fn browse(&self, category: &str) -> Result<Value, AmcastError> {
+    pub async fn browse(&self, category: &str) -> Result<Value, TonearmError> {
         let cat = serde_json::to_string(category).unwrap_or_else(|_| "\"\"".to_string());
         self.eval(
-            &format!("window.__amcast.browse({cat})"),
+            &format!("window.__tonearm.browse({cat})"),
             Duration::from_secs(20),
         )
         .await
     }
 
-    pub async fn queue(&self, limit: usize) -> Result<Value, AmcastError> {
+    pub async fn queue(&self, limit: usize) -> Result<Value, TonearmError> {
         self.eval(
-            &format!("window.__amcast.queue({limit})"),
+            &format!("window.__tonearm.queue({limit})"),
             Duration::from_secs(10),
         )
         .await
     }
 
-    pub async fn queue_add(&self, body: Value) -> Result<Value, AmcastError> {
+    pub async fn queue_add(&self, body: Value) -> Result<Value, TonearmError> {
         self.eval(
-            &format!("window.__amcast.queueAdd({body})"),
+            &format!("window.__tonearm.queueAdd({body})"),
             Duration::from_secs(10),
         )
         .await
     }
 
-    pub async fn rate(&self, value: i8, skip_on_dislike: bool) -> Result<Value, AmcastError> {
+    pub async fn rate(&self, value: i8, skip_on_dislike: bool) -> Result<Value, TonearmError> {
         self.eval(
-            &format!("window.__amcast.rate({value}, {skip_on_dislike})"),
+            &format!("window.__tonearm.rate({value}, {skip_on_dislike})"),
             Duration::from_secs(10),
         )
         .await
     }
 
-    pub async fn library_add(&self, cid: Option<String>) -> Result<Value, AmcastError> {
+    pub async fn library_add(&self, cid: Option<String>) -> Result<Value, TonearmError> {
         let id = cid.as_deref().map(str::trim).filter(|s| !s.is_empty());
         let id_js = serde_json::to_string(&id).unwrap_or_else(|_| "null".to_string());
         self.eval(
-            &format!("window.__amcast.libraryAdd({id_js})"),
+            &format!("window.__tonearm.libraryAdd({id_js})"),
             Duration::from_secs(10),
         )
         .await
@@ -625,12 +632,12 @@ impl MusicKitService {
         &self,
         playlist: String,
         cid: Option<String>,
-    ) -> Result<Value, AmcastError> {
+    ) -> Result<Value, TonearmError> {
         let id = cid.as_deref().map(str::trim).filter(|s| !s.is_empty());
         let pl_js = serde_json::to_string(&playlist).unwrap_or_else(|_| "\"\"".to_string());
         let id_js = serde_json::to_string(&id).unwrap_or_else(|_| "null".to_string());
         self.eval(
-            &format!("window.__amcast.playlistAdd({pl_js}, {id_js})"),
+            &format!("window.__tonearm.playlistAdd({pl_js}, {id_js})"),
             Duration::from_secs(10),
         )
         .await
@@ -641,13 +648,13 @@ impl MusicKitService {
         q: &str,
         types: Option<&str>,
         limit: Option<usize>,
-    ) -> Result<Value, AmcastError> {
+    ) -> Result<Value, TonearmError> {
         let types = types.map(str::trim).filter(|s| !s.is_empty());
         let q_js = serde_json::to_string(q).unwrap_or_else(|_| "\"\"".to_string());
         let t_js = serde_json::to_string(&types).unwrap_or_else(|_| "null".to_string());
         let l_js = serde_json::to_string(&limit).unwrap_or_else(|_| "null".to_string());
         self.eval(
-            &format!("window.__amcast.search({q_js}, {t_js}, {l_js})"),
+            &format!("window.__tonearm.search({q_js}, {t_js}, {l_js})"),
             Duration::from_secs(20),
         )
         .await
@@ -693,7 +700,7 @@ impl MusicKitService {
                 let Ok(value) = this
                     .cdp
                     .eval_json(
-                        "window.__amcast.state ? window.__amcast.state() : null",
+                        "window.__tonearm.state ? window.__tonearm.state() : null",
                         Duration::from_secs(5),
                     )
                     .await
@@ -717,18 +724,22 @@ impl MusicKitService {
 
     // --------------------------------------------------------------- helpers
 
-    async fn eval(&self, expression: &str, timeout: Duration) -> Result<Value, AmcastError> {
+    async fn eval(&self, expression: &str, timeout: Duration) -> Result<Value, TonearmError> {
         self.cdp
             .ensure_runtime(RUNTIME_JS)
             .await
-            .map_err(|e| AmcastError::Other(format!("cdp runtime: {e}")))?;
+            .map_err(|e| TonearmError::Other(format!("cdp runtime: {e}")))?;
         self.cdp
             .eval_json(expression, timeout)
             .await
-            .map_err(|e| AmcastError::Other(format!("cdp: {e}")))
+            .map_err(|e| TonearmError::Other(format!("cdp: {e}")))
     }
 
-    async fn call_control(&self, action: &str, req: &ControlRequest) -> Result<Value, AmcastError> {
+    async fn call_control(
+        &self,
+        action: &str,
+        req: &ControlRequest,
+    ) -> Result<Value, TonearmError> {
         let mut params = json!({});
         if let Some(minutes) = req.minutes {
             params["minutes"] = json!(minutes);
@@ -745,7 +756,7 @@ impl MusicKitService {
         }
         let act_json = serde_json::to_string(action).unwrap_or_else(|_| "\"state\"".to_string());
         self.eval(
-            &format!("window.__amcast.control({act_json}, {params})"),
+            &format!("window.__tonearm.control({act_json}, {params})"),
             Duration::from_secs(15),
         )
         .await

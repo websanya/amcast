@@ -1,13 +1,13 @@
 /**
- * amcast — Apple MusicKit runtime for the https://music.apple.com page.
+ * tonearm — Apple MusicKit runtime for the https://music.apple.com page.
  *
  * Injected via CDP Runtime.evaluate (embedded in the Rust binary with
  * include_str!). Self-contained ES2022, zero dependencies.
  *
- * Idempotent: re-evaluating reuses the existing window.__amcast (and its
+ * Idempotent: re-evaluating reuses the existing window.__tonearm (and its
  * TTL caches) instead of clobbering them.
  *
- * Public surface (window.__amcast):
+ * Public surface (window.__tonearm):
  *   state() browse(category) play(params) control(action, params)
  *   queue(limit) queueAdd(params) rate(value, skipOnDislike)
  *   libraryAdd(catalogId) playlistAdd(nameOrId, catalogId) search(q, types, limit)
@@ -19,7 +19,7 @@
   // Idempotent bootstrap
   // ---------------------------------------------------------------------------
   const W = window;
-  const PREV = W.__amcast || null;
+  const PREV = W.__tonearm || null;
   const VERSION = '1.0.1';
   if (PREV && PREV.__loaded === true && PREV.__version === VERSION) return PREV; // already loaded — keep caches
   const API = 'https://api.music.apple.com';
@@ -1505,6 +1505,6 @@
     search,
   };
 
-  W.__amcast = api;
+  W.__tonearm = api;
   return api;
 })();

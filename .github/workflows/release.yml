@@ -39,12 +39,12 @@ jobs:
         run: |
           cargo auditable build --release --locked
           mkdir -p dist
-          cp target/release/amcast dist/amcast-x86_64-unknown-linux-gnu
+          cp target/release/tonearm dist/tonearm-x86_64-unknown-linux-gnu
 
       - name: Generate CycloneDX SBOM and SHA256SUMS
         run: |
-          cargo cyclonedx --format json --override-filename amcast.cdx
-          mv amcast.cdx.json dist/
+          cargo cyclonedx --format json --override-filename tonearm.cdx
+          mv tonearm.cdx.json dist/
           (cd dist && sha256sum -- ./* > SHA256SUMS)
 
       - name: Attest build provenance (SLSA)

@@ -1,0 +1,1631 @@
+//! Voice command routing for thin clients (quasar-bridge, HA Assist,
+//! Wyoming). Parses natural-language RU/EN phrases into either a playback
+//! start ([`MusicKitService::play`]) or a player control
+//! ([`MusicKitService::control`]) and packages the result as a
+//! [`VoiceResponse`] the client speaks and attaches to the stream.
+
+use std::sync::LazyLock;
+
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::musickit::{ControlRequest, HubState, MusicKitService, PlayRequest, TonearmError};
+
+// ---------------------------------------------------------------- structs
+
+/// `POST /v1/voice` body.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct VoiceRequest {
+    pub text: String,
+    #[serde(default)]
+    pub speaker: Option<String>,
+    #[serde(default)]
+    pub active: bool,
+    #[serde(default)]
+    pub lang: Option<String>,
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// Stream attachment handed back to the client.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct VoiceAudio {
+    pub url: String,
+    pub live: bool,
+    pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stream_id: Option<String>,
+}
+
+/// `POST /v1/voice` reply.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct VoiceResponse {
+    pub handled: bool,
+    #[serde(default)]
+    pub active: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub speech: Option<String>,
+    #[serde(default)]
+    pub speak: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio: Option<VoiceAudio>,
+    #[serde(default)]
+    pub stop: bool,
+    #[serde(default)]
+    pub suppress_listening: bool,
+}
+
+// -------------------------------------------------------------- language
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lang {
+    Ru,
+    En,
+}
+
+fn is_cyrillic(ch: char) -> bool {
+    matches!(ch, 'а'..='я' | 'А'..='Я' | 'ё' | 'Ё')
+}
+
+fn auto_lang(text: &str) -> Lang {
+    if text.chars().any(is_cyrillic) {
+        Lang::Ru
+    } else {
+        Lang::En
+    }
+}
+
+fn detect_lang(text: &str, explicit: Option<&str>) -> Lang {
+    let lang = explicit
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase);
+    match lang.as_deref() {
+        Some(l) if l.starts_with("ru") => Lang::Ru,
+        Some(l) if l.starts_with("en") => Lang::En,
+        _ => auto_lang(text),
+    }
+}
+
+fn say(lang: Lang, ru: &str, en: &str) -> String {
+    match lang {
+        Lang::Ru => ru.to_string(),
+        Lang::En => en.to_string(),
+    }
+}
+
+// ------------------------------------------------------------ text norms
+
+/// Lowercase, punctuation -> spaces, ё -> е, strip leading assistant names
+/// ("алиса"/"яндекс") and polite filler ("пожалуйста" at either end).
+fn normalize(text: &str) -> String {
+    let lowered = text.to_lowercase();
+    let mut out = String::with_capacity(lowered.len());
+    for ch in lowered.chars() {
+        let c = if ch == 'ё' { 'е' } else { ch };
+        if c.is_alphanumeric() {
+            out.push(c);
+        } else {
+            out.push(' ');
+        }
+    }
+    let mut words: Vec<&str> = out.split_whitespace().collect();
+    if words.first().copied() == Some("алиса") || words.first().copied() == Some("яндекс")
+    {
+        words.remove(0);
+    }
+    if words.first().copied() == Some("пожалуйста") {
+        words.remove(0);
+    }
+    if words.last().copied() == Some("пожалуйста") {
+        words.pop();
+    }
+    words.join(" ")
+}
+
+// -------------------------------------------------------------- markers
+
+static RE_MARKER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?:^|\s)(?:(?:в|на|через|из)\s+)?(?:эппл|еппл|эпл|епл|apple)(?:\s+(?:мьюзик[еуа]?|музик[еуа]?|музык[ауеи]?|music))?(?:\s|$)|(?:^|\s)яблочн(?:ая|ую|ой)\s+музык[ауеи]?(?:\s|$)",
+    )
+    .expect("RE_MARKER compiles")
+});
+
+static RE_VERB: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^(?:включи|включить|поставь|поставить|запусти|запустить|сыграй|сыграть|воспроизведи|воспроизвести|найди|найти)\s+",
+    )
+    .expect("RE_VERB compiles")
+});
+
+static RE_VAGUE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?:^|\s)(?:что\s+нибудь|чтонибудь|подбери|посоветуй|под\s+настроение|под\s+дождь|какую\s+нибудь|какой\s+нибудь|something|anything|whatever|recommend\w*|suggest\w*)(?:\s|$)",
+    )
+    .expect("RE_VAGUE compiles")
+});
+
+// ------------------------------------------------------- semantic refs
+
+static RE_REPLAY_YEAR: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:реплей|replay|итоги)(?:\s+года)?(?:\s+за)?\s+(20\d\d)")
+        .expect("RE_REPLAY_YEAR compiles")
+});
+
+static RE_REPLAY_ALL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:реплей|replay)\s+(?:за\s+все\s+время|all\s*time)")
+        .expect("RE_REPLAY_ALL compiles")
+});
+
+static RE_REPLAY_LATEST: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:^|\s)(?:реплей|replay|итоги\s+года)(?:\s|$)")
+        .expect("RE_REPLAY_LATEST compiles")
+});
+
+static RE_CHART_CITY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:чарт|топ(?:\s+100)?)\s+город\w*\s+(.+)").expect("RE_CHART_CITY compiles")
+});
+
+static RE_STATION_ART: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:станци\w*|радио)\s+(?:по\s+|групп\w*\s+|артист\w*\s+)?(.+)")
+        .expect("RE_STATION_ART compiles")
+});
+
+// ---------------------------------------------------------- kind words
+
+static RE_SHUFFLE_WORD: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:вперемешку|перемеша\w*|случайн\w*|шафл\w*|shuffle|random)$")
+        .expect("RE_SHUFFLE_WORD compiles")
+});
+
+static RE_MY_WORD: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(?:мой|моя|мои|мое|мою|моих)$").expect("RE_MY_WORD compiles"));
+
+static RE_LIBRARY_WORD: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:избранн\w*|любим\w*|favorites?|favourites?|liked)$")
+        .expect("RE_LIBRARY_WORD compiles")
+});
+
+static RE_ALBUM_WORD: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^альбом\w*$").expect("RE_ALBUM_WORD compiles"));
+
+static RE_PLAYLIST_WORD: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^плейлист\w*$").expect("RE_PLAYLIST_WORD compiles"));
+
+static RE_ARTIST_WORD: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:артист|исполнител\w*|групп\w*|artist|band)$").expect("RE_ARTIST_WORD compiles")
+});
+
+static RE_SONG_WORD: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:песн\w*|трек\w*|song|track|tune)$").expect("RE_SONG_WORD compiles")
+});
+
+static RE_MUSIC_FILLER: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(?:музык\w*|music)$").expect("RE_MUSIC_FILLER compiles"));
+
+static RE_VERSION_FILLER: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(?:верси\w*|version)$").expect("RE_VERSION_FILLER compiles"));
+
+static RE_ACOUSTIC: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(?:акустическ\w*|acoustic)$").expect("RE_ACOUSTIC compiles"));
+
+static RE_LIVE_WORD: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:лайв|live|жив\w*|концертн\w*)$").expect("RE_LIVE_WORD compiles")
+});
+
+static RE_REMIX_WORD: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(?:ремикс\w*|remix)$").expect("RE_REMIX_WORD compiles"));
+
+static RE_INSTRUMENTAL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:инструментал\w*|минус\w*|instrumental)$").expect("RE_INSTRUMENTAL compiles")
+});
+
+// ------------------------------------------------------- library phrase
+
+static RE_LIBRARY_PHRASE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:^|\s)(?:heavy\s+rotation|в\s+ротаци\w*)(?:\s|$)")
+        .expect("RE_LIBRARY_PHRASE compiles")
+});
+
+// --------------------------------------------------------- control cmds
+
+static RE_STATE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?:что\s+(?:сейчас\s+)?играет|что\s+за\s+(?:трек|песн|музык)\w*|какая\s+(?:песня|песню|музык\w*|музыка)|кто\s+(?:поет|исполняет)|назови\s+(?:трек|песню|песня|музык\w*)|what(?:\s+s)?\s*(?:is\s+)?playing|now\s+playing|what\s+(?:track|song|music)\s+(?:is\s+)?(?:this|playing))",
+    )
+    .expect("RE_STATE compiles")
+});
+
+static RE_SHUFFLE_OFF: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?:(?:выключи|отключи|останови|убери)\s+(?:перемешивание|шафл)|(?:перемешивание|шафл)\s+(?:выключи|отключи|останови)|без\s+перемешивания|не\s+перемешивай|по\s+порядку|shuffle\s+off|turn\s+off\s+shuffle|no\s+shuffle|in\s+order)",
+    )
+    .expect("RE_SHUFFLE_OFF compiles")
+});
+
+static RE_SHUFFLE_ON: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:перемешай|перемешать|перемешивание|вперемешку|шафл|shuffle)")
+        .expect("RE_SHUFFLE_ON compiles")
+});
+
+static RE_REPEAT_NONE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?:выключи|отключи|сними|убери)\s+(?:активный\s+)?повтор|повтор\w*\s+(?:выключи|отключи|сними)|без\s+повтора?|repeat\s+off|no\s+repeat",
+    )
+    .expect("RE_REPEAT_NONE compiles")
+});
+
+static RE_REPEAT_ALL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"повтор\w*\s+(?:плейлист\w*|все)(?:\s|$)|повторяй\s+(?:плейлист\w*|все)(?:\s|$)|repeat\s+all|repeat\s+everything",
+    )
+    .expect("RE_REPEAT_ALL compiles")
+});
+
+static RE_REPEAT_ONE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"повтор\w*\s+(?:трек|песн)|на\s+повтор|включи\s+повтор|повтор\w*\s+включи|repeat\s+(?:one|this|current|track|song)",
+    )
+    .expect("RE_REPEAT_ONE compiles")
+});
+
+static RE_SEEK_START: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?:перемотай|перемотать|отмотай|отмотать|перемести|вернись|верни)\w*\s+(?:на\s+|с\s+|в\s+)?(?:начал[оа]|началу)|back\s+to\s+(?:the\s+)?(?:start|beginning)|from\s+(?:the\s+)?beginning",
+    )
+
+    .expect("RE_SEEK_START compiles")
+});
+
+static RE_SEEK_VERB: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?:перемотай|перемотать|отмотай|отмотать|перемести|rewind|fast\s*forward|forward)\w*",
+    )
+    .expect("RE_SEEK_VERB compiles")
+});
+
+static RE_SEEK_NUM: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(\d+)\s*(секунд\w*|минут\w*|мин\w*|час\w*|сек\w*|seconds?|secs?|minutes?|mins?|hours?)?",
+    )
+    .expect("RE_SEEK_NUM compiles")
+});
+
+static RE_SEEK_HALF: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"полминут\w*|половин\w*\s+минут\w*").expect("RE_SEEK_HALF compiles")
+});
+
+static RE_SEEK_HALF_EN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"half\s+(?:an?\s+)?minute").expect("RE_SEEK_HALF_EN compiles"));
+
+static RE_SEEK_PAIR: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"пар\w*\s+минут\w*").expect("RE_SEEK_PAIR compiles"));
+
+static RE_SEEK_MIN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?:^|\s)минут\w*(?:\s|$)").expect("RE_SEEK_MIN compiles"));
+
+static RE_SEEK_MIN_EN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?:^|\s)minutes?(?:\s|$)").expect("RE_SEEK_MIN_EN compiles"));
+
+static RE_SEEK_SEC: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?:^|\s)секунд\w*(?:\s|$)").expect("RE_SEEK_SEC compiles"));
+
+static RE_SEEK_SEC_EN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?:^|\s)seconds?(?:\s|$)").expect("RE_SEEK_SEC_EN compiles"));
+
+static RE_DISLIKE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^(?:поставь\s+)?(?:дизлайк|антилайк)(?:\s+(?:этому\s+)?(?:треку|песне))?$|^(?:мне\s+)?не\s+нравится(?:\s+(?:этот\s+трек|эта\s+песня|эта\s+музыка))?$|^не\s+лайк$|^(?:dislike|thumbs\s+down)(?:\s+(?:this\s+)?(?:track|song))?$|^not\s+for\s+me$",
+    )
+    .expect("RE_DISLIKE compiles")
+});
+
+static RE_LOVE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^(?:поставь\s+)?лайк(?:\s+(?:этому\s+)?(?:треку|песне))?$|^(?:мне\s+)?нравится(?:\s+(?:этот\s+трек|эта\s+песня|эта\s+музыка))?$|^(?:thumbs\s+up|love\s+(?:it|this(?:\s+song|\s+track)?)|like\s+(?:this\s+(?:song|track)|it))$",
+    )
+    .expect("RE_LOVE compiles")
+});
+
+static RE_LIBRARY_ADD: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?:добавь|сохрани)(?:\s+(?:этот|текущий))?(?:\s+(?:трек|песню))?\s+(?:в\s+)?(?:медиатеку|библиотеку|избранное|мою\s+музыку)|сохрани\s+(?:этот\s+)?(?:трек|песню)|add\s+(?:this\s+)?(?:track|song|to)\s+(?:to\s+)?(?:my\s+)?(?:library|favorites|favourites|liked)",
+    )
+    .expect("RE_LIBRARY_ADD compiles")
+});
+
+static RE_PLAYLIST_ADD: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?:добавь|сохрани)(?:\s+(?:этот|текущий))?(?:\s+(?:трек|песню))?\s+в\s+плейлист\s+(.+)|add\s+(?:this\s+)?(?:track|song)?\s*(?:to\s+)?(?:the\s+)?playlist\s+(.+)",
+    )
+    .expect("RE_PLAYLIST_ADD compiles")
+});
+
+static RE_QUEUE_READ: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?:что\s+дальше(?:\s+в\s+очереди)?|какие\s+следующие\s+(?:треки|песни)|покажи\s+очередь|что\s+в\s+очереди|what\s+s?\s*(?:next|is\s+next|in\s+the\s+queue)|show\s+(?:the\s+)?queue|next\s+in\s+(?:the\s+)?queue)",
+    )
+    .expect("RE_QUEUE_READ compiles")
+});
+
+// --------------------------------------------------------- sleep timer
+
+static RE_SLEEP_CANCEL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?:отмени|выключи|отключи|сними|убери)\s+(?:активный\s+|текущий\s+)?таймер\s+сна|таймер\s+сна\s+(?:отмени|выключи|отключи|сними)|без\s+таймера\s+сна|cancel\s+(?:the\s+)?sleep\s+timer|sleep\s+timer\s+(?:off|cancel)|turn\s+off\s+(?:the\s+)?sleep\s+timer",
+    )
+    .expect("RE_SLEEP_CANCEL compiles")
+});
+
+static RE_SLEEP_MIN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"таймер\s+сна\s+(?:на\s+)?(\d+)\s*(мин\w*|час\w*|ч(?:\s|$))?")
+        .expect("RE_SLEEP_MIN compiles")
+});
+
+static RE_SLEEP_OFF: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"выключи\s+музык\w*\s+через\s+(\d+)\s*(мин\w*|час\w*|ч(?:\s|$)|сек\w*)?")
+        .expect("RE_SLEEP_OFF compiles")
+});
+
+static RE_SLEEP_HALF: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:таймер\s+сна\s+на|выключи\s+музык\w*\s+через)\s+полчас\w*")
+        .expect("RE_SLEEP_HALF compiles")
+});
+
+static RE_SLEEP_HOUR: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:таймер\s+сна\s+на|выключи\s+музык\w*\s+через)\s+час(?:\s|$)")
+        .expect("RE_SLEEP_HOUR compiles")
+});
+
+static RE_SLEEP_EN_SET: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"sleep\s+timer\s+(?:for\s+)?(\d+)\s*(minutes?|mins?|hours?)?")
+        .expect("RE_SLEEP_EN_SET compiles")
+});
+
+static RE_SLEEP_EN_OFF: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"turn\s+off\s+(?:the\s+)?music\s+in\s+(\d+)\s*(minutes?|mins?|hours?|seconds?)?")
+        .expect("RE_SLEEP_EN_OFF compiles")
+});
+
+// --------------------------------------------------- generic playback
+// Anchored to avoid stealing ordinary conversation while audio is active
+// (e.g. "неделю назад", "что было дальше", "let's play a game").
+
+static RE_NEXT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^(?:(?:включи|поставь)\s+)?(?:следующ(?:ий|ую|ая)\s*(?:трек|песн\w*)?|дальше|пропусти(?:\s+(?:трек|песню))?|next(?:\s+(?:track|song))?|skip(?:\s+(?:this\s+)?(?:track|song))?)$",
+    )
+    .expect("RE_NEXT compiles")
+});
+
+static RE_PREV: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^(?:(?:включи|поставь|верни)\s+)?(?:предыдущ(?:ий|ую|ая)\s*(?:трек|песн\w*)?|назад|previous(?:\s+(?:track|song))?|prev(?:\s+(?:track|song))?|go\s+back|back)$",
+    )
+    .expect("RE_PREV compiles")
+});
+
+static RE_RESTART: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^(?:(?:включи|поставь|сыграй)\s+)?(?:сначала|заново|с\s+начала|restart(?:\s+(?:track|song))?|start\s+over|from\s+(?:the\s+)?beginning)$",
+    )
+    .expect("RE_RESTART compiles")
+});
+
+static RE_PAUSE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^(?:поставь\s+на\s+)?(?:пауза|паузу|притормози|приостанови(?:\s+музык\w*)?|pause(?:\s+(?:the\s+)?music)?)$",
+    )
+    .expect("RE_PAUSE compiles")
+});
+
+static RE_STOP: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^(?:стоп|хватит|останови(?:\s+(?:музык\w*|воспроизведение))?|выключи\s+музык\w*|stop(?:\s+(?:the\s+)?(?:music|playback))?)$",
+    )
+    .expect("RE_STOP compiles")
+});
+
+static RE_RESUME: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^(?:продолж(?:и|ай)(?:\s+(?:музык\w*|воспроизведение))?|включи\s+(?:обратно|дальше)|возобнови(?:\s+музык\w*)?|resume(?:\s+(?:music|playback))?|continue(?:\s+(?:music|playback))?|unpause|play)$",
+    )
+    .expect("RE_RESUME compiles")
+});
+
+// ------------------------------------------------------ play commands
+
+/// `apple music play X` lead form.
+static RE_EN_PLAY_LEAD: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^apple\s+music\s+(?:play|put\s+on)\s+(.+)$").expect("RE_EN_PLAY_LEAD compiles")
+});
+
+/// `play X on/in/from apple music` trail form.
+static RE_EN_PLAY_TRAIL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:play|put\s+on)\s+(.+?)\s+(?:on|in|from)\s+apple\s+music\s*$")
+        .expect("RE_EN_PLAY_TRAIL compiles")
+});
+
+/// Bare `play apple music` / `apple music` -> resume or favorites.
+static RE_EN_BARE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:play|put\s+on)\s+apple\s+music$|^apple\s+music$").expect("RE_EN_BARE compiles")
+});
+
+// ------------------------------------------------------------ intents
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PlayIntent {
+    pub ref_str: Option<String>,
+    pub query: String,
+    pub kind: Option<String>,
+    pub shuffle: bool,
+    pub version: Option<String>,
+    pub resume_or_fav: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum VoiceControl {
+    Next,
+    Prev,
+    Restart,
+    Pause,
+    Stop,
+    Resume,
+    State,
+    ShuffleOn,
+    ShuffleOff,
+    RepeatOne,
+    RepeatAll,
+    RepeatNone,
+    SeekStart,
+    SeekDelta(f64),
+    Love,
+    Dislike,
+    LibraryAdd,
+    PlaylistAdd(String),
+    Queue,
+    SleepTimer(u32),
+}
+
+fn control_action(ctrl: &VoiceControl) -> &'static str {
+    match ctrl {
+        VoiceControl::Next => "next",
+        VoiceControl::Prev => "prev",
+        VoiceControl::Restart | VoiceControl::SeekStart => "seek0",
+        VoiceControl::Pause => "pause",
+        VoiceControl::Stop => "stop",
+        VoiceControl::Resume => "resume",
+        VoiceControl::State => "state",
+        VoiceControl::ShuffleOn | VoiceControl::ShuffleOff => "shuffle",
+        VoiceControl::RepeatOne | VoiceControl::RepeatAll | VoiceControl::RepeatNone => "repeat",
+        VoiceControl::SeekDelta(_) => "seek",
+        VoiceControl::Love => "love",
+        VoiceControl::Dislike => "dislike",
+        VoiceControl::LibraryAdd => "library_add",
+        VoiceControl::PlaylistAdd(_) => "playlist_add",
+        VoiceControl::Queue => "queue",
+        VoiceControl::SleepTimer(_) => "sleep_timer",
+    }
+}
+
+// ------------------------------------------------------ semantic refs
+
+fn match_semantic_ref(q: &str) -> Option<String> {
+    if RE_REPLAY_ALL.is_match(q) {
+        return Some("replay:all-time".to_string());
+    }
+    if let Some(caps) = RE_REPLAY_YEAR.captures(q)
+        && let Some(year) = caps.get(1)
+    {
+        return Some(format!("replay:{}", year.as_str()));
+    }
+    if RE_REPLAY_LATEST.is_match(q) {
+        return Some("replay:latest".to_string());
+    }
+    let has = |needle: &str| q.contains(needle);
+    if has("станция открытий") || has("станцию открытий") || has("discovery station")
+    {
+        return Some("station:discovery".to_string());
+    }
+    if has("моя станция")
+        || has("мою станцию")
+        || has("моя волна")
+        || has("мою волну")
+        || has("my station")
+    {
+        return Some("station:personal".to_string());
+    }
+    if has("heavy rotation") || has("в ротации") || has("часто слуша") {
+        return Some("mix:heavy-rotation".to_string());
+    }
+    if has("новинк") || has("новой музыки") || has("новая музыка") || has("new music")
+    {
+        return Some("mix:new-music".to_string());
+    }
+    if has("бодрый микс") || has("бодрую") || has("get up") {
+        return Some("mix:get-up".to_string());
+    }
+    if has("чилл микс") || has("чил микс") || has("chill mix") {
+        return Some("mix:chill".to_string());
+    }
+    if has("микс друзей") || has("friends mix") {
+        return Some("mix:friends".to_string());
+    }
+    if has("микс избранного") || has("essentials") || has("favorites mix") {
+        return Some("mix:essentials".to_string());
+    }
+    if has("apple music 1") || has("радио 1") {
+        return Some("radio:apple-music-1".to_string());
+    }
+    if has("радио хит") || has("music hits") {
+        return Some("radio:hits".to_string());
+    }
+    if has("радио кантри") || has("music country") {
+        return Some("radio:country".to_string());
+    }
+    if has("радио клуб") || has("music club") {
+        return Some("radio:club".to_string());
+    }
+    if has("радио чилл") || has("радио чил") || has("music chill") {
+        return Some("radio:chill".to_string());
+    }
+    if has("musica uno") || has("музика уно") {
+        return Some("radio:musica-uno".to_string());
+    }
+    if has("мировой чарт") || has("топ 100 мир") || has("global top 100") {
+        return Some("chart:top100:global".to_string());
+    }
+    if let Some(caps) = RE_CHART_CITY.captures(q)
+        && let Some(name) = caps.get(1)
+    {
+        let name = name.as_str().trim();
+        if !name.is_empty() {
+            return Some(format!("chart:city:{name}"));
+        }
+    }
+    if has("чарт") || has("топ 100") {
+        return Some("chart:top100:country".to_string());
+    }
+    if has("недавние треки") || has("недавно слушал") {
+        return Some("history:recent-tracks".to_string());
+    }
+    if has("недавно добавлен") {
+        return Some("history:recently-added".to_string());
+    }
+    if has("для спорта") || has("для трениров") || has("для бега") {
+        return Some("mood:workout".to_string());
+    }
+    if has("для фокуса") || has("для работы") || has("для учебы") {
+        return Some("mood:focus".to_string());
+    }
+    if has("для сна") || has("перед сном") {
+        return Some("mood:sleep".to_string());
+    }
+    if has("для вечеринки") || has("вечеринку") {
+        return Some("mood:party".to_string());
+    }
+    if has("в дорогу") || has("для дороги") {
+        return Some("mood:road-trip".to_string());
+    }
+    if has("для релакса") || has("для отдыха") {
+        return Some("mood:relax".to_string());
+    }
+    if has("детскую") || has("детская") {
+        return Some("mood:kids".to_string());
+    }
+    if let Some(caps) = RE_STATION_ART.captures(q)
+        && let Some(target) = caps.get(1)
+    {
+        let target = target.as_str().trim();
+        if !target.is_empty() {
+            return Some(format!("station:artist:{target}"));
+        }
+    }
+    None
+}
+
+// ------------------------------------------------------- play parsing
+
+fn build_intent(q: &str) -> PlayIntent {
+    if let Some(ref_str) = match_semantic_ref(q) {
+        let shuffle = q.split_whitespace().any(|w| RE_SHUFFLE_WORD.is_match(w));
+        return PlayIntent {
+            ref_str: Some(ref_str),
+            query: String::new(),
+            kind: None,
+            shuffle,
+            version: None,
+            resume_or_fav: false,
+        };
+    }
+    let mut kind: Option<&'static str> = None;
+    let mut version: Option<&'static str> = None;
+    let mut shuffle = false;
+    let mut kept: Vec<&str> = Vec::new();
+    if RE_LIBRARY_PHRASE.is_match(q) {
+        kind = Some("library");
+    }
+    for word in q.split_whitespace() {
+        if RE_SHUFFLE_WORD.is_match(word) {
+            shuffle = true;
+        } else if RE_MY_WORD.is_match(word) {
+            if kind.is_none() {
+                kind = Some("library");
+            }
+        } else if RE_LIBRARY_WORD.is_match(word) {
+            if kind.is_none() {
+                kind = Some("library");
+            }
+            kept.push(word);
+        } else if RE_ALBUM_WORD.is_match(word) {
+            if kind.is_none() {
+                kind = Some("album");
+            }
+        } else if RE_PLAYLIST_WORD.is_match(word) {
+            if kind.is_none() {
+                kind = Some("playlist");
+            }
+        } else if RE_ARTIST_WORD.is_match(word) {
+            if kind.is_none() {
+                kind = Some("artist");
+            }
+        } else if RE_SONG_WORD.is_match(word) {
+            if kind.is_none() {
+                kind = Some("song");
+            }
+        } else if RE_VERSION_FILLER.is_match(word) {
+            // Skip filler word "версию/version".
+        } else if RE_ACOUSTIC.is_match(word) {
+            if version.is_none() {
+                version = Some("acoustic");
+            }
+        } else if RE_LIVE_WORD.is_match(word) {
+            if version.is_none() {
+                version = Some("live");
+            }
+        } else if RE_REMIX_WORD.is_match(word) {
+            if version.is_none() {
+                version = Some("remix");
+            }
+        } else if RE_INSTRUMENTAL.is_match(word) {
+            if version.is_none() {
+                version = Some("instrumental");
+            }
+        } else if RE_MUSIC_FILLER.is_match(word) {
+            // Skip generic "музыка/music".
+        } else {
+            kept.push(word);
+        }
+    }
+    let query = kept.join(" ");
+    let resume_or_fav = query.is_empty();
+    PlayIntent {
+        ref_str: None,
+        query,
+        kind: kind.map(str::to_string),
+        shuffle,
+        version: version.map(str::to_string),
+        resume_or_fav,
+    }
+}
+
+/// Returns `Some` when the text is a play command for Apple Music.
+fn parse_play_query(text: &str) -> Option<PlayIntent> {
+    let norm = normalize(text);
+    if norm.is_empty() {
+        return None;
+    }
+    if RE_VAGUE.is_match(&norm) {
+        return None;
+    }
+    let q: String = if let Some(caps) = RE_EN_PLAY_LEAD.captures(&norm) {
+        caps[1].to_string()
+    } else if let Some(caps) = RE_EN_PLAY_TRAIL.captures(&norm) {
+        caps[1].to_string()
+    } else if RE_MARKER.is_match(&norm) && RE_VERB.is_match(&norm) {
+        let stripped = RE_VERB.replace(&norm, "");
+        let stripped = RE_MARKER.replace_all(&stripped, " ");
+        stripped.split_whitespace().collect::<Vec<_>>().join(" ")
+    } else if RE_EN_BARE.is_match(&norm) {
+        return Some(PlayIntent {
+            ref_str: None,
+            query: String::new(),
+            kind: None,
+            shuffle: false,
+            version: None,
+            resume_or_fav: true,
+        });
+    } else {
+        return None;
+    };
+    Some(build_intent(&q))
+}
+
+// ---------------------------------------------------- control parsing
+
+fn seek_delta(norm: &str) -> Option<f64> {
+    if !RE_SEEK_VERB.is_match(norm) {
+        return None;
+    }
+    let negative = norm.contains("назад")
+        || (norm.contains("отмота") && !norm.contains("вперед"))
+        || norm.contains("rewind");
+    let sign = if negative { -1.0 } else { 1.0 };
+    let mut total = 0.0;
+    let mut found = false;
+    for caps in RE_SEEK_NUM.captures_iter(norm) {
+        let Some(num) = caps.get(1) else { continue };
+        let Ok(value) = num.as_str().parse::<f64>() else {
+            continue;
+        };
+        let unit = caps.get(2).map_or("", |m| m.as_str());
+        let mult = if unit.starts_with("мин") || unit.starts_with("min") {
+            60.0
+        } else if unit.starts_with("час") || unit == "ч" || unit.starts_with("hour") {
+            3600.0
+        } else {
+            1.0
+        };
+        total += value * mult;
+        found = true;
+    }
+    if found && total > 0.0 {
+        return Some((sign * total).clamp(-3600.0, 3600.0));
+    }
+    if RE_SEEK_HALF.is_match(norm) || RE_SEEK_HALF_EN.is_match(norm) {
+        return Some(sign * 30.0);
+    }
+    if RE_SEEK_PAIR.is_match(norm) {
+        return Some(sign * 120.0);
+    }
+    if RE_SEEK_MIN.is_match(norm) || RE_SEEK_MIN_EN.is_match(norm) {
+        return Some(sign * 60.0);
+    }
+    if RE_SEEK_SEC.is_match(norm) || RE_SEEK_SEC_EN.is_match(norm) {
+        return Some(sign * 1.0);
+    }
+    Some(sign * 30.0)
+}
+
+fn sleep_timer_minutes(norm: &str) -> Option<u32> {
+    if RE_SLEEP_CANCEL.is_match(norm) {
+        return Some(0);
+    }
+    if let Some(caps) = RE_SLEEP_MIN.captures(norm)
+        && let Some(num) = caps.get(1)
+    {
+        let Ok(value) = num.as_str().parse::<u32>() else {
+            return None;
+        };
+        let mult = caps
+            .get(2)
+            .is_some_and(|u| u.as_str().starts_with("час") || u.as_str().trim() == "ч");
+        return Some(
+            (if mult {
+                value.saturating_mul(60)
+            } else {
+                value
+            })
+            .min(1440),
+        );
+    }
+    if let Some(caps) = RE_SLEEP_OFF.captures(norm)
+        && let Some(num) = caps.get(1)
+    {
+        let Ok(value) = num.as_str().parse::<u32>() else {
+            return None;
+        };
+        let unit = caps.get(2).map_or("", |m| m.as_str().trim());
+        let minutes = if unit.starts_with("час") || unit == "ч" {
+            value.saturating_mul(60)
+        } else if unit.starts_with("сек") {
+            value.div_ceil(60).max(1)
+        } else {
+            value
+        };
+        return Some(minutes.min(1440));
+    }
+    if RE_SLEEP_HALF.is_match(norm) {
+        return Some(30);
+    }
+    if RE_SLEEP_HOUR.is_match(norm) {
+        return Some(60);
+    }
+    if let Some(caps) = RE_SLEEP_EN_SET.captures(norm)
+        && let Some(num) = caps.get(1)
+    {
+        let Ok(value) = num.as_str().parse::<u32>() else {
+            return None;
+        };
+        let mult = caps.get(2).is_some_and(|u| u.as_str().starts_with("hour"));
+        return Some(
+            (if mult {
+                value.saturating_mul(60)
+            } else {
+                value
+            })
+            .min(1440),
+        );
+    }
+    if let Some(caps) = RE_SLEEP_EN_OFF.captures(norm)
+        && let Some(num) = caps.get(1)
+    {
+        let Ok(value) = num.as_str().parse::<u32>() else {
+            return None;
+        };
+        let unit = caps.get(2).map_or("", |m| m.as_str());
+        let minutes = if unit.starts_with("hour") {
+            value.saturating_mul(60)
+        } else if unit.starts_with("second") {
+            value.div_ceil(60).max(1)
+        } else {
+            value
+        };
+        return Some(minutes.min(1440));
+    }
+    None
+}
+
+fn minutes_word_ru(n: u32) -> &'static str {
+    let n10 = n % 10;
+    let n100 = n % 100;
+    if n10 == 1 && n100 != 11 {
+        "минуту"
+    } else if (2..=4).contains(&n10) && !(12..=14).contains(&n100) {
+        "минуты"
+    } else {
+        "минут"
+    }
+}
+
+/// Returns `Some` when the text is a player control command.
+fn parse_control_command(text: &str) -> Option<VoiceControl> {
+    let norm = normalize(text);
+    if norm.is_empty() {
+        return None;
+    }
+    if let Some(minutes) = sleep_timer_minutes(&norm) {
+        return Some(VoiceControl::SleepTimer(minutes));
+    }
+    if RE_STATE.is_match(&norm) {
+        return Some(VoiceControl::State);
+    }
+    if RE_SHUFFLE_OFF.is_match(&norm) {
+        return Some(VoiceControl::ShuffleOff);
+    }
+    if RE_SHUFFLE_ON.is_match(&norm) {
+        return Some(VoiceControl::ShuffleOn);
+    }
+    if RE_REPEAT_NONE.is_match(&norm) {
+        return Some(VoiceControl::RepeatNone);
+    }
+    if RE_REPEAT_ALL.is_match(&norm) {
+        return Some(VoiceControl::RepeatAll);
+    }
+    if RE_REPEAT_ONE.is_match(&norm) {
+        return Some(VoiceControl::RepeatOne);
+    }
+    if RE_SEEK_START.is_match(&norm) {
+        return Some(VoiceControl::SeekStart);
+    }
+    if let Some(delta) = seek_delta(&norm) {
+        return Some(VoiceControl::SeekDelta(delta));
+    }
+    if RE_PLAYLIST_ADD.captures(&norm).is_some()
+        && let Some(caps) = RE_PLAYLIST_ADD.captures(&norm)
+    {
+        let name = caps
+            .get(1)
+            .or_else(|| caps.get(2))
+            .map_or(String::new(), |m| m.as_str().trim().to_string());
+        if !name.is_empty() {
+            return Some(VoiceControl::PlaylistAdd(name));
+        }
+    }
+    if RE_LIBRARY_ADD.is_match(&norm) {
+        return Some(VoiceControl::LibraryAdd);
+    }
+    if RE_QUEUE_READ.is_match(&norm) {
+        return Some(VoiceControl::Queue);
+    }
+    if RE_DISLIKE.is_match(&norm) {
+        return Some(VoiceControl::Dislike);
+    }
+    if RE_LOVE.is_match(&norm) {
+        return Some(VoiceControl::Love);
+    }
+    if RE_NEXT.is_match(&norm) {
+        return Some(VoiceControl::Next);
+    }
+    if RE_PREV.is_match(&norm) {
+        return Some(VoiceControl::Prev);
+    }
+    if RE_RESTART.is_match(&norm) {
+        return Some(VoiceControl::Restart);
+    }
+    if RE_PAUSE.is_match(&norm) {
+        return Some(VoiceControl::Pause);
+    }
+    if RE_STOP.is_match(&norm) {
+        return Some(VoiceControl::Stop);
+    }
+    if RE_RESUME.is_match(&norm) {
+        return Some(VoiceControl::Resume);
+    }
+    None
+}
+
+// ------------------------------------------------------------ handler
+
+/// Handles `POST /v1/voice`: routes play commands to
+/// [`MusicKitService::play`], control commands to
+/// [`MusicKitService::control`], and lets everything else pass through
+/// untouched (`handled: false`).
+pub async fn handle_voice(service: &MusicKitService, req: VoiceRequest) -> VoiceResponse {
+    let lang = detect_lang(&req.text, req.lang.as_deref());
+    if let Some(intent) = parse_play_query(&req.text) {
+        if req.dry_run {
+            return VoiceResponse {
+                handled: true,
+                active: true,
+                ..Default::default()
+            };
+        }
+        return play_intent_response(service, &intent, lang, req.active).await;
+    }
+    let active = req.active || service.snapshot_state().active;
+    if !active {
+        return VoiceResponse {
+            handled: false,
+            ..Default::default()
+        };
+    }
+    match parse_control_command(&req.text) {
+        Some(_ctrl) if req.dry_run => VoiceResponse {
+            handled: true,
+            active,
+            ..Default::default()
+        },
+        Some(ctrl) => control_intent_response(service, &ctrl, lang, active).await,
+        None => VoiceResponse {
+            handled: false,
+            ..Default::default()
+        },
+    }
+}
+
+async fn play_intent_response(
+    service: &MusicKitService,
+    intent: &PlayIntent,
+    lang: Lang,
+    req_active: bool,
+) -> VoiceResponse {
+    let play_req = PlayRequest {
+        ref_str: intent.ref_str.clone(),
+        query: (!intent.query.is_empty()).then(|| intent.query.clone()),
+        kind: intent.kind.clone(),
+        shuffle: intent.shuffle,
+        version: intent.version.clone(),
+        resume_or_fav: intent.resume_or_fav,
+        url: None,
+        id: None,
+    };
+    match service.play(play_req).await {
+        Ok(resp) => {
+            let label = resp
+                .title
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    resp.label
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
+                .or_else(|| (!intent.query.is_empty()).then_some(intent.query.as_str()))
+                .map(str::to_string)
+                .unwrap_or_else(|| "Apple Music".to_string());
+            let cut = resp.cut_seq;
+            VoiceResponse {
+                handled: true,
+                active: true,
+                speech: Some(say(
+                    lang,
+                    &format!("Включаю {label}."),
+                    &format!("Playing {label}."),
+                )),
+                speak: true,
+                audio: Some(VoiceAudio {
+                    url: resp.stream_url,
+                    live: true,
+                    title: label,
+                    stream_id: Some(format!("tonearm-{cut}")),
+                }),
+                stop: false,
+                suppress_listening: true,
+            }
+        }
+        Err(TonearmError::NotAuthorized) => speech_response(
+            req_active,
+            lang,
+            &say(
+                lang,
+                "Нужна повторная авторизация в Apple Music на сервере.",
+                "Apple Music needs re-authorization on the server.",
+            ),
+        ),
+        Err(TonearmError::NotFound) => {
+            let text = if intent.query.is_empty() {
+                say(
+                    lang,
+                    "Ничего не нашла в Apple Music.",
+                    "Found nothing in Apple Music.",
+                )
+            } else {
+                let q = &intent.query;
+                say(
+                    lang,
+                    &format!("Не нашла {q} в Apple Music."),
+                    &format!("Couldn't find {q} in Apple Music."),
+                )
+            };
+            speech_response(req_active, lang, &text)
+        }
+        Err(_) => speech_response(
+            req_active,
+            lang,
+            &say(
+                lang,
+                "Не удалось включить Apple Music.",
+                "Couldn't start Apple Music.",
+            ),
+        ),
+    }
+}
+
+fn stream_url_with_cut(service: &MusicKitService, snap: &HubState) -> String {
+    service.stream_url_at(snap.cut_seq)
+}
+
+async fn control_intent_response(
+    service: &MusicKitService,
+    ctrl: &VoiceControl,
+    lang: Lang,
+    active: bool,
+) -> VoiceResponse {
+    match ctrl {
+        VoiceControl::Pause | VoiceControl::Stop => {
+            let action = if matches!(ctrl, VoiceControl::Stop) {
+                "stop"
+            } else {
+                "pause"
+            };
+            let creq = ControlRequest {
+                action: action.to_string(),
+                ..Default::default()
+            };
+            let _ = service.control(creq).await;
+            VoiceResponse {
+                handled: true,
+                active: action != "stop",
+                stop: true,
+                suppress_listening: true,
+                ..Default::default()
+            }
+        }
+        VoiceControl::Next
+        | VoiceControl::Prev
+        | VoiceControl::Restart
+        | VoiceControl::Resume
+        | VoiceControl::SeekStart
+        | VoiceControl::SeekDelta(_) => {
+            let mut creq = ControlRequest {
+                action: control_action(ctrl).to_string(),
+                ..Default::default()
+            };
+            if let VoiceControl::SeekDelta(delta) = ctrl {
+                creq.delta = Some(*delta);
+            }
+            match service.control(creq).await {
+                Ok(_) => {
+                    let snap = service.snapshot_state();
+                    let url = stream_url_with_cut(service, &snap);
+                    let title = snap
+                        .title
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            snap.label
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                        })
+                        .map(str::to_string)
+                        .unwrap_or_else(|| "Apple Music".to_string());
+                    let cut = snap.cut_seq;
+                    VoiceResponse {
+                        handled: true,
+                        active: true,
+                        speak: false,
+                        audio: Some(VoiceAudio {
+                            url,
+                            live: true,
+                            title,
+                            stream_id: Some(format!("tonearm-{cut}")),
+                        }),
+                        ..Default::default()
+                    }
+                }
+                Err(_) => speech_response(
+                    active,
+                    lang,
+                    &say(
+                        lang,
+                        "Не удалось выполнить команду в Apple Music.",
+                        "Couldn't run that command in Apple Music.",
+                    ),
+                ),
+            }
+        }
+        VoiceControl::LibraryAdd => match service.library_add(None).await {
+            Ok(_) => speech_response(
+                active,
+                lang,
+                &say(
+                    lang,
+                    "Добавила трек в медиатеку.",
+                    "Added the track to your library.",
+                ),
+            ),
+            Err(_) => speech_response(
+                active,
+                lang,
+                &say(
+                    lang,
+                    "Не удалось добавить трек в медиатеку.",
+                    "Couldn't add the track to your library.",
+                ),
+            ),
+        },
+        VoiceControl::PlaylistAdd(name) => {
+            let result = service.playlist_add(name.clone(), None).await;
+            let text = match result {
+                Ok(_) => say(
+                    lang,
+                    &format!("Добавила трек в плейлист {name}."),
+                    &format!("Added the track to playlist {name}."),
+                ),
+                Err(_) => say(
+                    lang,
+                    &format!("Не удалось добавить трек в плейлист {name}."),
+                    &format!("Couldn't add the track to playlist {name}."),
+                ),
+            };
+            speech_response(active, lang, &text)
+        }
+        VoiceControl::Queue => match service.queue(3).await {
+            Ok(value) => speech_response(active, lang, &queue_speech(&value, lang)),
+            Err(_) => speech_response(
+                active,
+                lang,
+                &say(
+                    lang,
+                    "Не удалось прочитать очередь.",
+                    "Couldn't read the queue.",
+                ),
+            ),
+        },
+        VoiceControl::Love
+        | VoiceControl::Dislike
+        | VoiceControl::ShuffleOn
+        | VoiceControl::ShuffleOff
+        | VoiceControl::RepeatOne
+        | VoiceControl::RepeatAll
+        | VoiceControl::RepeatNone
+        | VoiceControl::State
+        | VoiceControl::SleepTimer(_) => control_speech_response(service, ctrl, lang, active).await,
+    }
+}
+
+async fn control_speech_response(
+    service: &MusicKitService,
+    ctrl: &VoiceControl,
+    lang: Lang,
+    active: bool,
+) -> VoiceResponse {
+    let mut creq = ControlRequest {
+        action: control_action(ctrl).to_string(),
+        ..Default::default()
+    };
+    match ctrl {
+        VoiceControl::ShuffleOn => creq.value = Some("on".to_string()),
+        VoiceControl::ShuffleOff => creq.value = Some("off".to_string()),
+        VoiceControl::RepeatOne => creq.value = Some("one".to_string()),
+        VoiceControl::RepeatAll => creq.value = Some("all".to_string()),
+        VoiceControl::RepeatNone => creq.value = Some("none".to_string()),
+        VoiceControl::SleepTimer(minutes) => creq.minutes = Some(*minutes),
+        _ => {}
+    }
+    let result = service.control(creq).await;
+    let text = match (ctrl, result) {
+        (_, Err(_)) => say(
+            lang,
+            "Не удалось выполнить команду в Apple Music.",
+            "Couldn't run that command in Apple Music.",
+        ),
+        (VoiceControl::Love, _) => say(lang, "Поставила лайк.", "Loved it."),
+        (VoiceControl::Dislike, _) => say(lang, "Учла, переключаю.", "Noted, switching."),
+        (VoiceControl::ShuffleOn, _) => say(lang, "Включила перемешивание.", "Shuffle on."),
+        (VoiceControl::ShuffleOff, _) => say(lang, "Выключила перемешивание.", "Shuffle off."),
+        (VoiceControl::RepeatOne, _) => {
+            say(lang, "Повторяю текущий трек.", "Repeating this track.")
+        }
+        (VoiceControl::RepeatAll, _) => say(lang, "Повторяю все.", "Repeating everything."),
+        (VoiceControl::RepeatNone, _) => say(lang, "Повтор выключен.", "Repeat off."),
+        (VoiceControl::State, _) => state_speech(service, lang),
+        (VoiceControl::SleepTimer(0), _) => {
+            say(lang, "Таймер сна отменен.", "Sleep timer canceled.")
+        }
+        (VoiceControl::SleepTimer(n), _) => {
+            let word = if lang == Lang::Ru {
+                minutes_word_ru(*n)
+            } else if *n == 1 {
+                "minute"
+            } else {
+                "minutes"
+            };
+            say(
+                lang,
+                &format!("Таймер сна на {n} {word}."),
+                &format!("Sleep timer set for {n} {word}."),
+            )
+        }
+        _ => String::new(),
+    };
+    speech_response(active, lang, &text)
+}
+
+fn state_speech(service: &MusicKitService, lang: Lang) -> String {
+    let snap = service.snapshot_state();
+    let track = snap
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            snap.label
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .map(str::to_string);
+    let artist = snap
+        .artist
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match (track, artist) {
+        (Some(t), Some(a)) if !t.contains(a) => say(
+            lang,
+            &format!("Сейчас играет {t}, {a}."),
+            &format!("Now playing {t}, {a}."),
+        ),
+        (Some(t), _) => say(
+            lang,
+            &format!("Сейчас играет {t}."),
+            &format!("Now playing {t}."),
+        ),
+        (None, _) => say(lang, "Сейчас ничего не играет.", "Nothing is playing."),
+    }
+}
+
+fn queue_speech(value: &Value, lang: Lang) -> String {
+    let arr = value
+        .get("upcoming")
+        .and_then(Value::as_array)
+        .or_else(|| value.as_array());
+    let Some(arr) = arr else {
+        return say(
+            lang,
+            "Дальше в очереди ничего нет.",
+            "Nothing next in the queue.",
+        );
+    };
+    let mut items: Vec<String> = Vec::new();
+    for item in arr {
+        let Some(title) = item
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let artist = item
+            .get("artist")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        items.push(match artist {
+            Some(a) => format!("{title}, {a}"),
+            None => title.to_string(),
+        });
+    }
+    if items.is_empty() {
+        return say(
+            lang,
+            "Дальше в очереди ничего нет.",
+            "Nothing next in the queue.",
+        );
+    }
+    let joined = items.join(", ");
+    say(
+        lang,
+        &format!("Дальше в очереди: {joined}."),
+        &format!("Next in the queue: {joined}."),
+    )
+}
+
+fn speech_response(active: bool, _lang: Lang, text: &str) -> VoiceResponse {
+    VoiceResponse {
+        handled: true,
+        active,
+        speak: true,
+        suppress_listening: true,
+        speech: Some(text.to_string()),
+        ..Default::default()
+    }
+}
+
+// --------------------------------------------------------------- tests
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn intent(text: &str) -> PlayIntent {
+        parse_play_query(text).expect("play intent")
+    }
+
+    fn ctrl(text: &str) -> VoiceControl {
+        parse_control_command(text).expect("control command")
+    }
+
+    #[test]
+    fn play_ru_basic_query() {
+        let i = intent("включи bohemian rhapsody на эпл мьюзик");
+        assert_eq!(i.query, "bohemian rhapsody");
+        assert_eq!(i.kind, None);
+        assert!(!i.resume_or_fav);
+    }
+
+    #[test]
+    fn play_ru_album_kind() {
+        let i = intent("поставь альбом темная сторона луны на эпл мьюзик");
+        assert_eq!(i.kind.as_deref(), Some("album"));
+        assert_eq!(i.query, "темная сторона луны");
+    }
+
+    #[test]
+    fn play_ru_shuffle_flag() {
+        let i = intent("включи песню hey jude вперемешку на эпл мьюзик");
+        assert!(i.shuffle);
+        assert_eq!(i.query, "hey jude");
+    }
+
+    #[test]
+    fn play_semantic_ref_mix() {
+        let i = intent("включи микс избранного на эпл мьюзик");
+        assert_eq!(i.ref_str.as_deref(), Some("mix:essentials"));
+        assert!(!i.resume_or_fav);
+    }
+
+    #[test]
+    fn play_semantic_ref_replay_year() {
+        let i = intent("включи реплей за 2024 на эпл мьюзик");
+        assert_eq!(i.ref_str.as_deref(), Some("replay:2024"));
+    }
+
+    #[test]
+    fn play_semantic_ref_replay_all_time() {
+        let i = intent("включи реплей за все время на эпл мьюзик");
+        assert_eq!(i.ref_str.as_deref(), Some("replay:all-time"));
+    }
+
+    #[test]
+    fn play_semantic_ref_station_artist() {
+        let i = intent("включи станцию radiohead на эпл мьюзик");
+        assert_eq!(i.ref_str.as_deref(), Some("station:artist:radiohead"));
+    }
+
+    #[test]
+    fn play_semantic_ref_mood() {
+        let i = intent("включи музыку для спорта на эпл мьюзик");
+        assert_eq!(i.ref_str.as_deref(), Some("mood:workout"));
+    }
+
+    #[test]
+    fn play_vague_rejected() {
+        assert!(parse_play_query("включи что нибудь на эпл мьюзик").is_none());
+        assert!(parse_play_query("подбери музыку на эпл мьюзик").is_none());
+        assert!(parse_play_query("посоветуй музыку на эпл мьюзик").is_none());
+    }
+
+    #[test]
+    fn play_requires_marker() {
+        assert!(parse_play_query("включи музыку").is_none());
+        assert!(parse_play_query("включи bohemian rhapsody").is_none());
+    }
+
+    #[test]
+    fn play_en_basic() {
+        let i = intent("play bohemian rhapsody on apple music");
+        assert_eq!(i.query, "bohemian rhapsody");
+        let i = intent("apple music play chill mix");
+        assert_eq!(i.ref_str.as_deref(), Some("mix:chill"));
+    }
+
+    #[test]
+    fn play_en_bare_resume() {
+        let i = intent("play apple music");
+        assert!(i.resume_or_fav);
+    }
+
+    #[test]
+    fn play_en_vague_rejected() {
+        assert!(parse_play_query("play something on apple music").is_none());
+        assert!(parse_play_query("play anything on apple music").is_none());
+    }
+
+    #[test]
+    fn play_ru_resume_or_fav() {
+        let i = intent("включи эпл мьюзик");
+        assert!(i.resume_or_fav);
+    }
+
+    #[test]
+    fn play_version_acoustic() {
+        let i = intent("поставь hey jude acoustic на эпл мьюзик");
+        assert_eq!(i.version.as_deref(), Some("acoustic"));
+        assert_eq!(i.query, "hey jude");
+    }
+
+    #[test]
+    fn control_next_prev() {
+        assert_eq!(ctrl("следующий трек"), VoiceControl::Next);
+        assert_eq!(ctrl("пропусти"), VoiceControl::Next);
+        assert_eq!(ctrl("skip"), VoiceControl::Next);
+        assert_eq!(ctrl("предыдущий трек"), VoiceControl::Prev);
+        assert_eq!(ctrl("назад"), VoiceControl::Prev);
+    }
+
+    #[test]
+    fn control_pause_stop_resume() {
+        assert_eq!(ctrl("пауза"), VoiceControl::Pause);
+        assert_eq!(ctrl("поставь на паузу"), VoiceControl::Pause);
+        assert_eq!(ctrl("стоп"), VoiceControl::Stop);
+        assert_eq!(ctrl("выключи музыку"), VoiceControl::Stop);
+        assert_eq!(ctrl("продолжи"), VoiceControl::Resume);
+        assert_eq!(ctrl("play"), VoiceControl::Resume);
+    }
+
+    #[test]
+    fn control_state() {
+        assert_eq!(ctrl("что играет"), VoiceControl::State);
+        assert_eq!(ctrl("что сейчас играет"), VoiceControl::State);
+        assert_eq!(ctrl("what is playing"), VoiceControl::State);
+    }
+
+    #[test]
+    fn control_shuffle() {
+        assert_eq!(ctrl("перемешай"), VoiceControl::ShuffleOn);
+        assert_eq!(ctrl("выключи перемешивание"), VoiceControl::ShuffleOff);
+        assert_eq!(ctrl("shuffle off"), VoiceControl::ShuffleOff);
+    }
+
+    #[test]
+
+    fn control_repeat() {
+        assert_eq!(ctrl("повтор трека"), VoiceControl::RepeatOne);
+        assert_eq!(ctrl("повтор плейлиста"), VoiceControl::RepeatAll);
+        assert_eq!(ctrl("выключи повтор"), VoiceControl::RepeatNone);
+    }
+
+    #[test]
+    fn control_seek_start_restart() {
+        assert_eq!(ctrl("перемотай в начало"), VoiceControl::SeekStart);
+        assert_eq!(ctrl("сначала"), VoiceControl::Restart);
+    }
+
+    #[test]
+    fn control_seek_delta_ru() {
+        assert_eq!(
+            ctrl("перемотай на 30 секунд"),
+            VoiceControl::SeekDelta(30.0)
+        );
+        assert_eq!(
+            ctrl("отмотай назад 2 минуты"),
+            VoiceControl::SeekDelta(-120.0)
+        );
+        assert_eq!(
+            ctrl("перемотай вперед на минуту"),
+            VoiceControl::SeekDelta(60.0)
+        );
+    }
+
+    #[test]
+    fn control_seek_delta_en() {
+        assert_eq!(
+            ctrl("fast forward 30 seconds"),
+            VoiceControl::SeekDelta(30.0)
+        );
+        assert_eq!(ctrl("rewind 30 seconds"), VoiceControl::SeekDelta(-30.0));
+    }
+
+    #[test]
+    fn control_sleep_timer() {
+        assert_eq!(ctrl("таймер сна на 30 минут"), VoiceControl::SleepTimer(30));
+        assert_eq!(ctrl("отмени таймер сна"), VoiceControl::SleepTimer(0));
+        assert_eq!(
+            ctrl("выключи музыку через час"),
+            VoiceControl::SleepTimer(60)
+        );
+        assert_eq!(ctrl("таймер сна на полчаса"), VoiceControl::SleepTimer(30));
+        assert_eq!(
+            ctrl("sleep timer for 45 minutes"),
+            VoiceControl::SleepTimer(45)
+        );
+        assert_eq!(ctrl("cancel sleep timer"), VoiceControl::SleepTimer(0));
+    }
+
+    #[test]
+    fn control_library_playlist_queue() {
+        assert_eq!(ctrl("добавь трек в медиатеку"), VoiceControl::LibraryAdd);
+        assert_eq!(
+            ctrl("добавь трек в плейлист вечеринка"),
+            VoiceControl::PlaylistAdd("вечеринка".to_string())
+        );
+        assert_eq!(ctrl("что дальше в очереди"), VoiceControl::Queue);
+        assert_eq!(
+            ctrl("add this track to playlist evening"),
+            VoiceControl::PlaylistAdd("evening".to_string())
+        );
+    }
+
+    #[test]
+    fn control_love_dislike() {
+        assert_eq!(ctrl("поставь лайк"), VoiceControl::Love);
+        assert_eq!(ctrl("дизлайк"), VoiceControl::Dislike);
+    }
+
+    #[test]
+    fn normalize_basics() {
+        assert_eq!(
+            normalize("Алиса, поставь музыку на эпл мьюзик"),
+            "поставь музыку на эпл мьюзик"
+        );
+        assert_eq!(normalize("включи музыку пожалуйста"), "включи музыку");
+        assert_eq!(normalize("Ёлка"), "елка");
+        assert_eq!(normalize("что-нибудь"), "что нибудь");
+    }
+
+    #[test]
+    fn control_does_not_steal_unrelated_speech() {
+        assert_eq!(parse_control_command("неделю назад"), None);
+        assert_eq!(parse_control_command("мне нравится погода"), None);
+        assert_eq!(parse_control_command("что было дальше в фильме"), None);
+        assert_eq!(parse_control_command("let's play a game"), None);
+        assert_eq!(parse_control_command("don't like it"), None);
+    }
+
+    #[test]
+    fn lang_detection() {
+        assert_eq!(detect_lang("включи музыку", None), Lang::Ru);
+        assert_eq!(detect_lang("play music", None), Lang::En);
+        assert_eq!(detect_lang("play music", Some("ru")), Lang::Ru);
+    }
+}

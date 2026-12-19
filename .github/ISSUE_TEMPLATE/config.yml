@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Questions, setups, and ideas
+    url: https://github.com/websanya/tonearm/discussions
+    about: Ask setup questions or share Home Assistant, Snapcast, ESP32, or quasar-bridge recipes.
+  - name: Security vulnerability
+    url: https://github.com/websanya/tonearm/security/advisories/new
+    about: Privately report a security issue.

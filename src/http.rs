@@ -21,7 +21,7 @@ use subtle::ConstantTimeEq;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::{BroadcastStream, ReceiverStream};
 
-use crate::musickit::{AmcastError, ControlRequest, HubState, MusicKitService, PlayRequest};
+use crate::musickit::{ControlRequest, HubState, MusicKitService, PlayRequest, TonearmError};
 
 /// Shared hub state: [`MusicKitService`] is already `Arc`-shaped internally.
 pub type AppState = Arc<MusicKitService>;
@@ -50,6 +50,8 @@ pub fn router(service: Arc<MusicKitService>) -> Router {
         .route("/v1/library/add", post(library_add))
         .route("/v1/playlists/add", post(playlist_add))
         .route("/v1/search", get(search))
+        .route("/v1/voice", post(voice_webhook))
+        .route("/mcp", post(crate::mcp::mcp_endpoint))
         .layer(middleware::from_fn_with_state(
             Arc::clone(&state),
             require_auth,
@@ -59,9 +61,18 @@ pub fn router(service: Arc<MusicKitService>) -> Router {
 
 // -------------------------------------------------------------- middleware
 
-/// Bearer-token gate. `/healthz` and `/readyz` stay open; a loopback bind
-/// without a configured token needs no auth either; everything else demands
-/// `Authorization: Bearer <token>` compared in constant time.
+/// Bearer-token gate. `/healthz` and `/readyz` stay open.
+///
+/// - Admin routes (`/v1/*`, `/mcp`, `/metrics`, `/play`, `/control`, `/state`)
+///   accept only `Authorization: Bearer <TONEARM_API_TOKEN>` (case-insensitive
+///   scheme, constant-time compare).
+/// - `/live.mp3` accepts `Authorization: Bearer <TONEARM_API_TOKEN>`,
+///   `Authorization: Bearer <TONEARM_STREAM_TOKEN>`, or `?token=<TONEARM_STREAM_TOKEN>`.
+///   The admin `api_token` is never accepted in query parameters.
+/// - Without a token (loopback or explicit `allow_insecure_lan`), browser
+///   cross-origin `Origin` headers and reverse-proxied `X-Forwarded-For` /
+///   `Forwarded` headers on loopback are rejected to block DNS rebinding and
+///   accidental proxy exposure.
 async fn require_auth(State(state): State<AppState>, request: Request, next: Next) -> Response {
     let path = request.uri().path();
     if path == "/healthz" || path == "/readyz" {
@@ -69,42 +80,92 @@ async fn require_auth(State(state): State<AppState>, request: Request, next: Nex
     }
     let config = state.config();
     let is_loopback = config.bind.ip().is_loopback();
-    let token = config
+    let api_token = config
         .api_token
         .as_deref()
         .map(str::trim)
         .filter(|t| !t.is_empty());
-    match token {
+    let stream_token = config
+        .stream_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty());
+
+    let bearer = extract_bearer(request.headers().get(header::AUTHORIZATION));
+
+    if path == "/live.mp3" {
+        let query_tok = request
+            .uri()
+            .query()
+            .and_then(|qs| qs.split('&').find_map(|kv| kv.strip_prefix("token=")));
+        if let Some(st) = stream_token
+            && (bearer.is_some_and(|v| constant_time_eq(v, st))
+                || query_tok.is_some_and(|v| constant_time_eq(v, st)))
+        {
+            return next.run(request).await;
+        }
+        if let Some(at) = api_token {
+            if bearer.is_some_and(|v| constant_time_eq(v, at)) {
+                return next.run(request).await;
+            }
+            return unauthorized();
+        }
+        if stream_token.is_some() {
+            return unauthorized();
+        }
+    }
+
+    match api_token {
         None if is_loopback => {
-            if is_loopback_host(request.headers().get(header::HOST)) {
+            if is_loopback_host(request.headers().get(header::HOST))
+                && !has_proxy_headers(request.headers())
+                && is_allowed_unauth_origin(request.headers().get(header::ORIGIN), true)
+            {
                 next.run(request).await
             } else {
                 unauthorized()
             }
         }
-        None if config.allow_insecure_lan => next.run(request).await,
-        None => unauthorized(),
-        Some(token) => {
-            let bearer = request
-                .headers()
-                .get(header::AUTHORIZATION)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.strip_prefix("Bearer "))
-                .map(str::trim);
-            let query_tok = if path == "/live.mp3" {
-                request
-                    .uri()
-                    .query()
-                    .and_then(|qs| qs.split('&').find_map(|kv| kv.strip_prefix("token=")))
+        None if config.allow_insecure_lan => {
+            if is_allowed_unauth_origin(request.headers().get(header::ORIGIN), false) {
+                next.run(request).await
             } else {
-                None
-            };
-            match bearer.or(query_tok) {
-                Some(value) if constant_time_eq(value, token) => next.run(request).await,
-                _ => unauthorized(),
+                unauthorized()
             }
         }
+        None => unauthorized(),
+        Some(token) => match bearer {
+            Some(value) if constant_time_eq(value, token) => next.run(request).await,
+            _ => unauthorized(),
+        },
     }
+}
+
+fn extract_bearer(header: Option<&HeaderValue>) -> Option<&str> {
+    let raw = header?.to_str().ok()?.trim();
+    let (scheme, token) = raw.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    let tok = token.trim();
+    (!tok.is_empty()).then_some(tok)
+}
+
+fn has_proxy_headers(headers: &HeaderMap) -> bool {
+    headers.contains_key("x-forwarded-for") || headers.contains_key(header::FORWARDED)
+}
+
+fn is_allowed_unauth_origin(origin: Option<&HeaderValue>, allow_loopback: bool) -> bool {
+    let Some(raw) = origin.and_then(|v| v.to_str().ok()) else {
+        return true; // Non-browser clients (curl, speakers, HA, MCP) omit Origin.
+    };
+    if !allow_loopback {
+        return false;
+    }
+    let o = raw.trim().to_ascii_lowercase();
+    o.starts_with("http://127.0.0.1")
+        || o.starts_with("http://localhost")
+        || o.starts_with("http://[::1]")
 }
 
 fn is_loopback_host(host: Option<&HeaderValue>) -> bool {
@@ -144,15 +205,15 @@ async fn readyz(State(state): State<AppState>) -> Response {
 async fn metrics(State(state): State<AppState>) -> Response {
     let snap = state.snapshot_state();
     let body = format!(
-        "# HELP amcast_active_clients Number of HTTP stream clients attached to /live.mp3.\n\
-         # TYPE amcast_active_clients gauge\n\
-         amcast_active_clients {clients}\n\
-         # HELP amcast_stream_seq Sequence of the most recent stream cut.\n\
-         # TYPE amcast_stream_seq gauge\n\
-         amcast_stream_seq {cut}\n\
-         # HELP amcast_playing 1 while the hub reports playback active.\n\
-         # TYPE amcast_playing gauge\n\
-         amcast_playing {playing}\n",
+        "# HELP tonearm_active_clients Number of HTTP stream clients attached to /live.mp3.\n\
+         # TYPE tonearm_active_clients gauge\n\
+         tonearm_active_clients {clients}\n\
+         # HELP tonearm_stream_seq Sequence of the most recent stream cut.\n\
+         # TYPE tonearm_stream_seq gauge\n\
+         tonearm_stream_seq {cut}\n\
+         # HELP tonearm_playing 1 while the hub reports playback active.\n\
+         # TYPE tonearm_playing gauge\n\
+         tonearm_playing {playing}\n",
         clients = snap.clients,
         cut = snap.cut_seq,
         playing = u8::from(snap.playing),
@@ -353,6 +414,13 @@ async fn search(State(state): State<AppState>, Query(q): Query<SearchQuery>) -> 
     }
 }
 
+async fn voice_webhook(
+    State(state): State<AppState>,
+    Json(req): Json<crate::voice::VoiceRequest>,
+) -> Json<crate::voice::VoiceResponse> {
+    Json(crate::voice::handle_voice(&state, req).await)
+}
+
 // ----------------------------------------------------------------- helpers
 
 fn json_reply(status: StatusCode, value: Value) -> Response {
@@ -361,18 +429,18 @@ fn json_reply(status: StatusCode, value: Value) -> Response {
     res
 }
 
-fn error_response(err: &AmcastError) -> Response {
+fn error_response(err: &TonearmError) -> Response {
     match err {
-        AmcastError::BadRef(msg) => json_reply(
+        TonearmError::BadRef(msg) => json_reply(
             StatusCode::BAD_REQUEST,
             json!({"error": "bad_ref", "message": msg}),
         ),
 
-        AmcastError::NotAuthorized => {
+        TonearmError::NotAuthorized => {
             json_reply(StatusCode::UNAUTHORIZED, json!({"error": "not_authorized"}))
         }
-        AmcastError::NotFound => json_reply(StatusCode::NOT_FOUND, json!({"error": "not_found"})),
-        AmcastError::Other(msg) => json_reply(
+        TonearmError::NotFound => json_reply(StatusCode::NOT_FOUND, json!({"error": "not_found"})),
+        TonearmError::Other(msg) => json_reply(
             StatusCode::BAD_GATEWAY,
             json!({"error": "upstream", "message": msg}),
         ),

@@ -1,15 +1,15 @@
-# amcast
+# tonearm
 
-[Страница проекта](https://websanya.github.io/amcast/ru/) | [English README](README.md) ([project page](https://websanya.github.io/amcast/))
+[Страница проекта](https://websanya.github.io/tonearm/ru/) | [English README](README.md) ([project page](https://websanya.github.io/tonearm/))
 
 Серверный мост Apple Music в HTTP/Icecast-поток и REST/SSE API поверх официального Google Chrome (`--headless=new`), Widevine CDM и MusicKit JS v3. Написан на Rust (`edition = 2024`, `unsafe_code = "forbid"`).
 
 Позволяет воспроизводить свою подписку Apple Music на Snapcast, Home Assistant, Sonos, MPD, Chromecast и умных колонках (например через `quasar-bridge`) с Linux x86_64 сервера без Android-устройства, `.wvd`-ключей и `Xvfb`.
 
 > **Дисклеймер и правила сервиса (ToS)**
-> `amcast` это неофициальный открытый проект для личного некоммерческого использования со своей активной подпиской Apple Music. Проект не связан с Apple Inc. и не одобрен ею. Apple Music товарный знак Apple Inc.
+> `tonearm` это неофициальный открытый проект для личного некоммерческого использования со своей активной подпиской Apple Music. Проект не связан с Apple Inc. и не одобрен ею. Apple Music товарный знак Apple Inc.
 >
-> `amcast` **не** обходит DRM, не извлекает ключи Widevine, не содержит встроенных токенов и не сохраняет аудио на диск. Воспроизведение идет исключительно внутри немодифицированного Google Chrome со штатным Widevine CDM, а звук снимается с виртуального аудиовыхода ОС (PulseAudio/PipeWire null-sink) в реальном времени. Автоматическое (headless) воспроизведение формально не предусмотрено Apple Media Services Terms and Conditions: Apple может в любой момент изменить веб-API, сбросить сессию или ограничить аккаунт. Использование на свой риск.
+> `tonearm` **не** обходит DRM, не извлекает ключи Widevine, не содержит встроенных токенов и не сохраняет аудио на диск. Воспроизведение идет исключительно внутри немодифицированного Google Chrome со штатным Widevine CDM, а звук снимается с виртуального аудиовыхода ОС (PulseAudio/PipeWire null-sink) в реальном времени. Автоматическое (headless) воспроизведение формально не предусмотрено Apple Media Services Terms and Conditions: Apple может в любой момент изменить веб-API, сбросить сессию или ограничить аккаунт. Использование на свой риск.
 
 ## Возможности
 
@@ -29,7 +29,15 @@
 - Веб-версия MusicKit JS v3 отдает **AAC 256 kbps** (перекодируется в 320 kbps MP3 для совместимости с плеерами); Lossless ALAC и Dolby Atmos в вебе недоступны.
 - Официальный `google-chrome-stable` с Widevine выпускается только под **Linux x86_64**.
 - Индивидуальная подписка Apple Music допускает 1 активный поток одновременно.
-- Лицензия Google Chrome и Widevine запрещает распространять их бинарники в публичных Docker-образах: собирайте образ локально по приложенному `Dockerfile` или запускайте бинарник `amcast` через `deploy/amcast.service`.
+- Лицензия Google Chrome и Widevine запрещает распространять их бинарники в публичных Docker-образах: собирайте образ локально по приложенному `Dockerfile` или запускайте бинарник `tonearm` через `deploy/tonearm.service`.
+
+## Интеграции и другие проекты
+
+- [Home Assistant](docs/integrations/home-assistant.md)
+- [Snapcast, MPD, VLC, `mpv` и ESP32](docs/integrations/snapcast-mpd.md)
+- [Встроенный MCP-сервер (`/mcp`)](docs/integrations/mcp.md)
+- [Яндекс Станция и `quasar-bridge` (`/v1/voice` и `/mcp`)](docs/integrations/quasar-bridge.md)
+- Другие проекты автора: [station-suite](https://websanya.github.io/station-suite/ru/), [tg-mtproto-rss](https://websanya.github.io/tg-mtproto-rss/ru/), [все проекты](https://websanya.github.io/ru/).
 
 ## Лицензия
 

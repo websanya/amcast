@@ -564,7 +564,7 @@ fn header_at(carry: &[u8], offset: usize) -> Option<[u8; 4]> {
 async fn drain_stderr(stderr: ChildStderr) {
     let mut lines = tokio::io::BufReader::new(stderr).lines();
     while let Ok(Some(line)) = lines.next_line().await {
-        tracing::warn!(target: "amcast::ffmpeg", "{line}");
+        tracing::warn!(target: "tonearm::ffmpeg", "{line}");
     }
 }
 
