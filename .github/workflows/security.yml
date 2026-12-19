@@ -242,6 +242,7 @@ jobs:
         with:
           online-audits: false
           min-severity: medium
+          advanced-security: ${{ github.event.repository.private == false }}
 
       - name: Run actionlint (pinned)
         uses: raven-actions/actionlint@b2c081142d48083ced1b35912160cab58b91b816 # v2.3.0

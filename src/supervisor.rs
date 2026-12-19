@@ -37,7 +37,7 @@ impl Default for SupervisorConfig {
     fn default() -> Self {
         Self {
             chrome_bin: None,
-            user_data_dir: std::env::temp_dir().join("amcast-chrome"),
+            user_data_dir: PathBuf::from("/var/lib/amcast/chrome-profile"),
             remote_debugging_port: 9222,
             sink: "amcast".to_string(),
             bitrate_kbps: 320,
