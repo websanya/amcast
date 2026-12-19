@@ -202,6 +202,7 @@ jobs:
       - name: Run Semgrep OSS (digest-pinned, no login)
         run: |
           IMAGE="semgrep/semgrep@sha256:0c8dfa7aa1ca8c50233ec9110e8cd88d139dedd603d56507493f74c6f4b3e062"
+          set +e
           docker run --rm -v "${{ github.workspace }}:/src" -w /src "$IMAGE" \
             semgrep scan --oss-only --metrics=off \
             --config p/rust \
@@ -209,6 +210,12 @@ jobs:
             --config p/security-audit \
             --sarif --output /src/semgrep.sarif \
             --error /src
+          rc=$?
+          set -e
+          if [ -f semgrep.sarif ]; then
+            jq -r '.runs[].results[] | "\(.ruleId) @ \(.locations[0].physicalLocation.artifactLocation.uri):\(.locations[0].physicalLocation.region.startLine) - \(.message.text)"' semgrep.sarif || true
+          fi
+          exit $rc
 
       - name: Upload Semgrep SARIF (public repos / non-fork PRs)
         if: always() && hashFiles('semgrep.sarif') != '' && github.event.repository.private == false && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)

@@ -19,9 +19,9 @@ all = { level = "warn", priority = -1 }
 anyhow = "1.0.105"
 axum = "0.8.9"
 bytes = "1.12.2"
-chrono = { version = "0.4.46", default-features = false, features = ["clock", "std"] }
 clap = { version = "4.6.10", features = ["derive", "env"] }
 futures-util = "0.3.34"
+jiff = { version = "0.2", default-features = false, features = ["std", "tz-system"] }
 nix = { version = "0.32.0", default-features = false, features = ["signal", "process"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "http2"] }
 serde = { version = "1.0.230", features = ["derive"] }

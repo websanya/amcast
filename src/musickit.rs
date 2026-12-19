@@ -824,5 +824,5 @@ fn json_str(value: &Value, key: &str) -> Option<String> {
 }
 
 fn now_unix() -> i64 {
-    chrono::Local::now().timestamp()
+    jiff::Timestamp::now().as_second()
 }

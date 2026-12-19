@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use chrono::{Duration as ChronoDuration, Local};
+use jiff::{ToSpan, Zoned};
 use nix::sys::signal::{Signal, killpg};
 use nix::unistd::Pid;
 use tokio::process::{Child, Command};
@@ -258,16 +258,22 @@ async fn stop_chrome(mut chrome: ChromeChild) {
 
 /// Wall-clock seconds (>= 1) until the next local `hour:minute`.
 fn duration_until(hour: u32, minute: u32) -> Duration {
-    let now = Local::now();
+    let now = Zoned::now();
+    let h = i8::try_from(hour.min(23)).unwrap_or(4);
+    let m = i8::try_from(minute.min(59)).unwrap_or(30);
     let today = now
-        .date_naive()
-        .and_hms_opt(hour, minute, 0)
-        .expect("hour/minute clamped into range");
-    let target = if now.naive_local() < today {
+        .with()
+        .hour(h)
+        .minute(m)
+        .second(0)
+        .subsec_nanosecond(0)
+        .build()
+        .unwrap_or_else(|_| now.clone());
+    let target = if today > now {
         today
     } else {
-        today + ChronoDuration::days(1)
+        today.checked_add(1.day()).unwrap_or(today)
     };
-    let delta = target - now.naive_local();
-    Duration::from_secs(delta.num_seconds().max(1) as u64)
+    let secs = target.timestamp().as_second() - now.timestamp().as_second();
+    Duration::from_secs(secs.max(1) as u64)
 }
