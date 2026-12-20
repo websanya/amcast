@@ -7,7 +7,7 @@ use std::sync::Arc;
 use axum::Json;
 use axum::Router;
 use axum::body::Body;
-use axum::extract::{Path, Query, Request, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -25,6 +25,10 @@ use crate::musickit::{ControlRequest, HubState, MusicKitService, PlayRequest, To
 
 /// Shared hub state: [`MusicKitService`] is already `Arc`-shaped internally.
 pub type AppState = Arc<MusicKitService>;
+
+/// Request-body cap for `POST /mcp`: bodies over 64 KiB are rejected with
+/// `413 Payload Too Large` before the JSON extractor buffers them.
+pub(crate) const MCP_MAX_BODY_BYTES: usize = 64 * 1024;
 
 pub fn router(service: Arc<MusicKitService>) -> Router {
     let state: AppState = Arc::clone(&service);
@@ -51,7 +55,10 @@ pub fn router(service: Arc<MusicKitService>) -> Router {
         .route("/v1/playlists/add", post(playlist_add))
         .route("/v1/search", get(search))
         .route("/v1/voice", post(voice_webhook))
-        .route("/mcp", post(crate::mcp::mcp_endpoint))
+        .route(
+            "/mcp",
+            post(crate::mcp::mcp_endpoint).layer(DefaultBodyLimit::max(MCP_MAX_BODY_BYTES)),
+        )
         .layer(middleware::from_fn_with_state(
             Arc::clone(&state),
             require_auth,

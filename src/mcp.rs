@@ -10,7 +10,7 @@
 //! as MCP `isError` results instead of HTTP 500s.
 
 use axum::Json;
-use axum::body::{Body, Bytes};
+use axum::body::Body;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -139,15 +139,27 @@ fn parse_request(payload: &Value) -> Result<RpcRequest, RpcError> {
 // ---------------------------------------------------------------- endpoint
 
 /// axum handler for `POST /mcp`.
-pub async fn mcp_endpoint(State(state): State<AppState>, body: Bytes) -> Response {
-    let payload: Value = match serde_json::from_slice(&body) {
-        Ok(v) => v,
+pub async fn mcp_endpoint(
+    State(state): State<AppState>,
+    payload: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    // `Json` buffers the body behind the router's `DefaultBodyLimit` cap, so
+    // deserialization is bounded: an oversized body never reaches
+    // `serde_json` and instead surfaces as `413 Payload Too Large`.
+    let value = match payload {
+        Ok(Json(v)) => v,
+        Err(axum::extract::rejection::JsonRejection::BytesRejection(rej)) => {
+            return rej.into_response();
+        }
+        Err(axum::extract::rejection::JsonRejection::MissingJsonContentType(rej)) => {
+            return rej.into_response();
+        }
         Err(_) => return rpc_error_response(None, CODE_PARSE_ERROR, "parse error: invalid JSON"),
     };
 
     // Per Streamable HTTP MCP spec, JSON-RPC responses sent by clients
     // (objects with `result` or `error` and no `method`) receive 202 Accepted.
-    if let Some(obj) = payload.as_object()
+    if let Some(obj) = value.as_object()
         && obj.get("jsonrpc").and_then(Value::as_str) == Some("2.0")
         && !obj.contains_key("method")
         && (obj.contains_key("result") || obj.contains_key("error"))
@@ -155,7 +167,7 @@ pub async fn mcp_endpoint(State(state): State<AppState>, body: Bytes) -> Respons
         return accepted_response();
     }
 
-    let request = match parse_request(&payload) {
+    let request = match parse_request(&value) {
         Ok(request) => request,
         Err(err) => return rpc_error_response(None, err.code, &err.message),
     };
@@ -910,5 +922,112 @@ mod tests {
         assert_eq!(bad["isError"], json!(true));
         assert_eq!(bad["content"][0]["text"], json!("boom"));
         assert!(bad.get("structuredContent").is_none());
+    }
+
+    // -------------------------------------------------- HTTP-level tests
+
+    /// Hub state for the endpoint tests: the `ping` and parse-error paths
+    /// never touch the MusicKit backend.
+    fn test_state() -> AppState {
+        use clap::Parser;
+        let mut config = crate::config::Config::parse_from(["tonearm"]);
+        config.api_token = None;
+        config.stream_token = None;
+        config.allow_insecure_lan = false;
+        let supervisor = std::sync::Arc::new(crate::supervisor::ChromeSupervisor::new(
+            crate::supervisor::SupervisorConfig {
+                chrome_bin: config.chrome_bin.clone(),
+                user_data_dir: config.chrome_profile.clone(),
+                remote_debugging_port: config.cdp_port,
+                sink: config.pulse_sink.clone(),
+                bitrate_kbps: config.bitrate_kbps,
+                music_url: config.start_url.clone(),
+                musickit_js: crate::musickit::RUNTIME_JS.to_string(),
+            },
+        ));
+        std::sync::Arc::new(crate::musickit::MusicKitService::new(config, supervisor))
+    }
+
+    /// POST `body` at the real `http::router` over loopback TCP (`axum::serve`,
+    /// same middleware and 64 KiB route-level `DefaultBodyLimit` cap) and
+    /// return the status plus the decoded JSON envelope when the response body
+    /// is JSON.
+    async fn call_mcp(body: Vec<u8>) -> (StatusCode, Option<Value>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ephemeral loopback port");
+        let addr = listener.local_addr().expect("local addr");
+        let app = crate::http::router(test_state());
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::new();
+        let res = client
+            .post(format!("http://{addr}/mcp"))
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .body(body)
+            .send()
+            .await
+            .expect("HTTP request to test router");
+        let status = StatusCode::from_u16(res.status().as_u16()).expect("valid status code");
+        let bytes = res.bytes().await.expect("response body");
+        server.abort();
+        (status, serde_json::from_slice::<Value>(&bytes).ok())
+    }
+
+    #[tokio::test]
+    async fn malformed_json_body_is_a_parse_error_over_http_200() {
+        let (status, value) = call_mcp(b"{not json".to_vec()).await;
+        assert_eq!(status, StatusCode::OK);
+        let value = value.expect("JSON error envelope");
+        assert_eq!(value["jsonrpc"], json!("2.0"));
+        assert_eq!(value["error"]["code"], json!(CODE_PARSE_ERROR));
+        assert_eq!(value["error"]["code"], json!(-32700));
+    }
+
+    #[tokio::test]
+    async fn body_over_the_limit_is_rejected_with_413() {
+        let body = vec![b'x'; crate::http::MCP_MAX_BODY_BYTES + 1];
+        let (status, _) = call_mcp(body).await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[tokio::test]
+    async fn missing_json_content_type_returns_415() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ephemeral loopback port");
+        let addr = listener.local_addr().expect("local addr");
+        let app = crate::http::router(test_state());
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let res = reqwest::Client::new()
+            .post(format!("http://{addr}/mcp"))
+            .header(axum::http::header::CONTENT_TYPE, "text/plain")
+            .body(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#)
+            .send()
+            .await
+            .expect("HTTP request");
+        assert_eq!(res.status().as_u16(), 415);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn ping_returns_the_empty_result_envelope() {
+        let body = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "ping",
+        }))
+        .expect("serialize request");
+        let (status, value) = call_mcp(body).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            value,
+            Some(json!({ "jsonrpc": "2.0", "id": 1, "result": {} }))
+        );
     }
 }
