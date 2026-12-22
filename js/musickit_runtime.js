@@ -20,8 +20,9 @@
   // ---------------------------------------------------------------------------
   const W = window;
   const PREV = W.__tonearm || null;
-  const VERSION = '1.0.2';
-  if (PREV && PREV.__loaded === true && PREV.__version === VERSION) return PREV; // already loaded — keep caches
+  // Build-time runtime hash: the Rust binary prepends `window.__tonearm_hash`
+  // next to this script. Re-evaluate cleanly when it is unset (manual eval).
+  if (PREV && PREV.__loaded === true && W.__tonearm_hash && PREV.__hash === W.__tonearm_hash) return PREV; // already loaded — keep caches
   const API = 'https://api.music.apple.com';
 
   // Reuse the previous cache store when re-injected, else a fresh Map.
@@ -133,10 +134,20 @@
 
   function storefrontId() {
     const m = getMusic();
-    let sf = m && m.storefrontId ? String(m.storefrontId) : null;
+    const raw = (m && (m.storefrontCountryCode || m.storefrontId))
+      ? String(m.storefrontCountryCode || m.storefrontId)
+      : null;
+    // Only two-letter codes may leak into /v1/catalog/<id>/ — a numeric
+    // storefrontId must never end up in a URL path.
+    let sf = (raw && /^[a-z]{2}$/i.test(raw)) ? raw : null;
     if (!sf) {
-      const match = String((W.location && W.location.hostname) || '').match(/music\.apple\.com\/([a-z]{2})\b/i);
+      // music.apple.com/<cc>/... — the storefront lives in the URL path, not the hostname.
+      const match = String((W.location && W.location.href) || '').match(/^https?:\/\/music\.apple\.com\/([a-z]{2})(?:\/|\?|#|$)/i);
       if (match) sf = match[1];
+    }
+    if (!sf) {
+      const cached = cget('storefront:v1');
+      if (cached && cached.accountStorefront) sf = String(cached.accountStorefront);
     }
     return (sf || 'us').toLowerCase();
   }
@@ -198,6 +209,12 @@
     station: 'stations', stations: 'stations',
   };
 
+  /** Plural -> singular, for canonical `catalog:<resource>:<id>` refs. */
+  const PLURAL_TO_SING = {
+    songs: 'song', albums: 'album', playlists: 'playlist',
+    stations: 'station', artists: 'artist',
+  };
+
   function plural(type) {
     return SING_TO_PLURAL[String(type || '').toLowerCase()] || String(type || '');
   }
@@ -235,19 +252,23 @@
     return null;
   }
 
-  /** Catalog id of a library-track resource (playParams "i.xxx" or bare numeric). */
+  /**
+   * Canonical catalog id for a library-track resource. Prefers
+   * playParams.catalogId / reportingId, then accepts only digit-bearing
+   * prefixed ids ("i.<digits>" / "a.<digits>") or bare numeric ids; anything
+   * else (e.g. full library ids like 'i.mmpNXVbuKXeVKq') is rejected so the
+   * caller falls back to the full library id.
+   */
   function trackCatalogId(r) {
     if (!r) return null;
-    const pp = r.attributes && r.attributes.playParams && r.attributes.playParams.id;
-    if (pp) {
-      const m = String(pp).match(/^i\.(\d+)$/i);
+    const pp = (r.attributes && r.attributes.playParams) || r.playParams || {};
+    for (const cand of [pp.catalogId, pp.reportingId, pp.id, r.id]) {
+      if (cand === undefined || cand === null) continue;
+      const s = String(cand);
+      const m = s.match(/^[ai]\.([0-9]+)$/i);
       if (m) return m[1];
-      if (/^\d+$/.test(String(pp))) return String(pp);
+      if (/^[0-9]+$/.test(s)) return s;
     }
-    const raw = String(r.id || '');
-    const m2 = raw.match(/^i\.(\d+)$/i);
-    if (m2) return m2[1];
-    if (/^\d+$/.test(raw)) return raw;
     return null;
   }
 
@@ -284,16 +305,25 @@
     return null;
   }
 
-  /** Wait until mk.isPlaying && (live || currentPlaybackTime > 0), up to timeoutMs. */
+  /** Wait until mk.isPlaying && (live || currentPlaybackTime > 0), up to
+   *  timeoutMs. While the player sits in a transitional state (Apple
+   *  MusicKit PlaybackStates: loading=1, waiting=8, stalled=9) the deadline
+   *  stretches up to a hard cap of 12000ms, so slow starts are not misread
+   *  as playback_failed. */
   async function waitPlaying(mk, timeoutMs = 4500) {
+    const HARD_CAP_MS = 12000;
     const t0 = Date.now();
-    while (Date.now() - t0 < timeoutMs) {
+    while (true) {
+      const elapsed = Date.now() - t0;
+      let deadline = timeoutMs;
       try {
         if (mk.isPlaying && (liveState() || (mk.currentPlaybackTime || 0) > 0)) return true;
+        const st = mk.playbackState;
+        if (st === 1 || st === 8 || st === 9) deadline = HARD_CAP_MS;
       } catch (_) { /* keep polling */ }
+      if (elapsed >= deadline) return false;
       await sleep(150);
     }
-    return false;
   }
 
   /** Wait for nowPlayingItem.id to change from beforeId, up to timeoutMs. */
@@ -307,6 +337,38 @@
       } catch (_) { /* keep polling */ }
     }
     return false;
+  }
+
+  /**
+   * Returns a preview_only failure (after best-effort stop) when playback is a
+   * 30-second preview, else null. Called right after playback starts.
+   */
+  function previewOnlyResult(mk) {
+    try {
+      const trackDurationSec = isNum(mk.currentPlaybackDuration) ? mk.currentPlaybackDuration : 0;
+      const item = mk.nowPlayingItem || null;
+      const a = (item && item.attributes) || {};
+      const catalogDurationMs = isNum(a.durationInMillis) ? a.durationInMillis : 0;
+      const shortTrack = trackDurationSec > 0 && trackDurationSec <= 31 && catalogDurationMs > 60000;
+      if (mk.previewOnly !== true && !shortTrack) return null;
+      try {
+        if (typeof mk.stop === 'function') Promise.resolve(mk.stop()).catch(() => {});
+        else if (typeof mk.pause === 'function') mk.pause();
+      } catch (_) { /* ignore */ }
+      return {
+        ok: false,
+        error: 'preview_only',
+        detail: {
+          sessionPreviewOnly: mk.previewOnly === true,
+          storefront: mk.storefrontCountryCode || null,
+          pageUrl: W.location.href,
+          duration: trackDurationSec,
+          catalogDurationMs,
+        },
+      };
+    } catch (_) {
+      return null;
+    }
   }
 
   function playResult(mk, label) {
@@ -481,10 +543,35 @@
     return { ok: true, category: 'radio', items: cset(key, items, TTL.radio) };
   }
 
-  /** Flatten a charts JSON payload into [{chart, id, type, name}]. */
+  /**
+   * Flatten a charts JSON payload into [{chart, id, type, name}].
+   * Apple's real /charts shape is { results: { songs: [{chart, name, data}],
+   * playlists: [...], dailyGlobalTopCharts: [...], cityCharts: [...] }, meta };
+   * a bare { data: [...] } payload still works as a fallback.
+   */
   function flattenChartJson(j) {
-    const data = Array.isArray(j && j.data) ? j.data : [];
     const items = [];
+    const results = (j && j.results) || null;
+    if (results && typeof results === 'object') {
+      for (const bucket of ['songs', 'playlists', 'dailyGlobalTopCharts', 'cityCharts']) {
+        const entries = Array.isArray(results[bucket]) ? results[bucket] : [];
+        for (const entry of entries) {
+          const chartName = (entry && entry.chart) || (entry && entry.name) || bucket;
+          const rows = Array.isArray(entry && entry.data) ? entry.data : [];
+          for (const r of rows) {
+            items.push({
+              chart: chartName,
+              id: String((r && r.id) || ''),
+              type: (r && r.type) || (bucket === 'songs' ? 'songs' : 'playlists'),
+              name: (r && r.attributes && r.attributes.name) || null,
+            });
+          }
+        }
+      }
+      if (items.length) return items;
+    }
+    // Fallback: a direct { data: [...] } payload of chart resources.
+    const data = Array.isArray(j && j.data) ? j.data : [];
     for (const chart of data) {
       const chartName = (chart && chart.attributes && chart.attributes.name) || (chart && chart.id) || null;
       const rel = (chart && chart.relationships) || {};
@@ -562,7 +649,8 @@
     const j = await apiFetch('/v1/catalog/' + storefrontId() + '/charts' +
       qstr({ types: 'songs,playlists', with: 'dailyGlobalTopCharts,cityCharts', l: 'en-US', limit: 20 }));
     const items = flattenChartJson(j);
-    return cset(key, items, TTL.charts);
+    cset(key, items, TTL.charts);
+    return { ok: true, category: 'charts', items };
   }
 
   async function browseGenres() {
@@ -572,7 +660,8 @@
     const j = await apiFetch('/v1/catalog/' + storefrontId() + '/genres' + qstr({ l: 'en-US', limit: 50 }));
     const data = Array.isArray(j && j.data) ? j.data : [];
     const items = data.map((g) => ({ id: String(g.id || ''), name: (g.attributes && g.attributes.name) || null }));
-    return cset(key, items, TTL.genres);
+    cset(key, items, TTL.genres);
+    return { ok: true, category: 'genres', items };
   }
 
 
@@ -897,9 +986,44 @@
           }
           case 'heavy-rotation': {
             const j = await apiFetch('/v1/me/history/heavy-rotation' + qstr({ limit: 10 }));
-            const ids = (Array.isArray(j && j.data) ? j.data : []).map((x) => String(x.id)).filter(Boolean);
-            if (!ids.length) return null;
-            return { payload: { songs: ids }, autoplay: true, label: 'history:heavy-rotation' };
+            const rows = Array.isArray(j && j.data) ? j.data : [];
+            // Route the top-ranked item by its own type instead of merging
+            // playlists, albums, stations and songs into one mixed payload.
+            const first = rows.find((r) => r && String(r.id || ''));
+            if (!first) return null;
+            const t = String(first.type || '').toLowerCase();
+            const ppKind = String((first.attributes && first.attributes.playParams && first.attributes.playParams.kind) || '').toLowerCase();
+            const label = 'history:heavy-rotation — ' +
+              ((first.attributes && first.attributes.name) || String(first.id || ''));
+            if (t === 'library-playlists') {
+              return { libraryPlaylist: first, label };
+            }
+            if (t === 'playlists' || ppKind === 'playlist') {
+              return { payload: { playlists: [String(first.id)] }, label };
+            }
+            if (t === 'albums' || t === 'library-albums' || ppKind === 'album') {
+              return { payload: { albums: [String(first.id)] }, label };
+            }
+            if (t === 'stations') {
+              return { payload: { stations: [String(first.id)] }, label };
+            }
+            // songs / library-songs: gather every song in the rotation.
+            const songIds = [];
+            for (const r of rows) {
+              if (!r) continue;
+              const rt = String(r.type || '').toLowerCase();
+              const rKind = String((r.attributes && r.attributes.playParams && r.attributes.playParams.kind) || '').toLowerCase();
+              const rid = (rt === 'library-songs')
+                ? (trackCatalogId(r) || String(r.id || ''))
+                : String(r.id || '');
+              if ((rt === 'songs' || rt === 'library-songs' || rKind === 'song') && rid) {
+                songIds.push(rid);
+              }
+            }
+            if (!songIds.length) {
+              return { payload: { songs: [String(first.id)] }, autoplay: true, label };
+            }
+            return { payload: { songs: songIds }, autoplay: true, label };
           }
           case 'recently-added': {
             const j = await apiFetch('/v1/me/library/recently-added' + qstr({ limit: 20 }));
@@ -989,17 +1113,42 @@
     return out;
   }
 
-  async function topUpLibraryPlaylist(plId, have) {
+  // Play generation counter: bumped on every play() entry so a background
+  // top-up started by a stale play() call never appends to a newer queue.
+  let _playGen = 0;
+
+  // Tracks playlists whose background top-up is currently in flight, so two
+  // rapid play() calls can never append duplicate overflow tracks via
+  // playLater. Errors stay best-effort (ignored) per call site.
+  const _topUpInFlight = new Set();
+
+  async function topUpLibraryPlaylist(plId, have, playGen) {
     const key = 'libtracks:' + plId;
     const max = 2000;
     if (have >= max) return cget(key);
+    if (_topUpInFlight.has(plId)) return cget(key);
+    _topUpInFlight.add(plId);
     try {
       const more = await fetchPlaylistTrackIds(plId, have, max);
       if (more.length) {
         const existing = Array.isArray(cget(key)) ? cget(key) : [];
+        const existingSet = new Set(existing);
+        const uniqueNew = more.filter((id) => !existingSet.has(id));
         cset(key, dedupe([...existing, ...more]), TTL.libTracks);
+        // Extend the live player queue so the overflow tracks actually play —
+        // only while this play() generation is current and there are
+        // genuinely new ids (no duplicates across rapid play() calls).
+        if (playGen === _playGen && uniqueNew.length > 0) {
+          const mk = getMk();
+          if (mk && typeof mk.playLater === 'function') {
+            try { await mk.playLater({ songs: uniqueNew }); } catch (_) { /* ignore */ }
+          }
+        }
       }
     } catch (_) { /* background best-effort */ }
+    finally {
+      _topUpInFlight.delete(plId);
+    }
     return cget(key);
   }
 
@@ -1020,31 +1169,125 @@
     if ('autoplayEnabled' in mk) {
       try { mk.autoplayEnabled = true; } catch (_) { /* ignore */ }
     }
-    mk.setQueue({ startPlaying: true, songs: arr });
-    mk.play();
-    await waitPlaying(mk, 4500);
+    // M2/M4: queue without autoplay, apply shuffleMode BEFORE track 1 starts
+    // (Fisher–Yates already permuted the array, so driver shuffle stays off),
+    // then start playback bounded by a 5s race; waitPlaying decides success.
+    await mk.setQueue(Object.assign({ startPlaying: false }, { songs: arr }));
+    if (mk && 'shuffleMode' in mk) {
+      try { mk.shuffleMode = 0; } catch (_) { /* ignore */ }
+    }
+    await Promise.race([
+      Promise.resolve(mk.play()).catch(() => {}),
+      sleep(5000),
+    ]);
+    const started = await waitPlaying(mk, 4500);
+    if (!started) {
+      try { Promise.resolve(mk.stop()).catch(() => {}); } catch (_) { /* ignore */ }
+      return { ok: false, error: 'playback_failed', label: opts.label || ('playlist: ' + ((pl.attributes && pl.attributes.name) || plId)) };
+    }
+    const preview = previewOnlyResult(mk);
+    if (preview) return preview;
 
-    // Background top-up up to 2000 tracks (cache TTL 10 min).
-    if (ids.length < 2000) topUpLibraryPlaylist(plId, ids.length).catch(() => {});
+    // Background top-up up to 2000 tracks (cache TTL 10 min); the play
+    // generation travels with the call so stale top-ups never extend a queue.
+    if (ids.length < 2000) topUpLibraryPlaylist(plId, ids.length, opts.playGen).catch(() => {});
 
     return playResult(mk, opts.label || ('playlist: ' + ((pl.attributes && pl.attributes.name) || plId)));
   }
 
   // -- Free query -------------------------------------------------------------
 
-  async function resolveQuery(p) {
-    const term = String(p.query || '').trim();
-    const kind = p.kind ? String(p.kind).toLowerCase() : null;
-    const types = kind ? plural(kind) : 'songs,albums,playlists,artists,stations';
-    const lim = Math.min(Math.max(Number(p.limit) || 10, 1), 25);
-
-    const j = await apiFetch('/v1/catalog/' + storefrontId() + '/search' +
-      qstr({ term, types, l: 'en-US', limit: lim }));
+  /** Library-only search via /v1/me/library/search (needs a Music-User-Token). */
+  async function resolveLibraryQuery(term, lim) {
+    const j = await apiFetch('/v1/me/library/search' +
+      qstr({ term, types: 'library-songs,library-albums,library-playlists,library-artists', l: 'en-US', limit: lim }));
     const results = (j && j.results) || {};
 
     const pick = (type) => {
       const rows = (results[type] && results[type].data) || [];
       return rows.length ? rows[0] : null;
+    };
+
+    let row = null;
+    let rowType = null;
+    for (const t of ['library-playlists', 'library-songs', 'library-albums', 'library-artists']) {
+      const r = pick(t);
+      if (r) { row = r; rowType = t; break; }
+    }
+    if (!row) return null;
+
+    const id = String(row.id || '');
+    const name = (row.attributes && row.attributes.name) || term;
+
+    if (rowType === 'library-playlists') {
+      // Play library playlists by their tracks (fetched locally).
+      return { libraryPlaylist: { id, attributes: { name } }, label: 'search: ' + name };
+    }
+    if (rowType === 'library-songs') {
+      const cid = trackCatalogId(row);
+      return { payload: { songs: [cid || id] }, autoplay: true, label: 'search: ' + name };
+    }
+    if (rowType === 'library-albums') return { payload: { albums: [id] }, label: 'search: ' + name };
+    if (rowType === 'library-artists') {
+      // setQueue cannot take bare artist ids: fetch the artist's top songs
+      // (fallback: their albums) and play those instead.
+      let songIds = [];
+      try {
+        const j2 = await apiFetch('/v1/me/library/artists/' + encodeURIComponent(id) + '/songs' +
+          qstr({ l: 'en-US', limit: 50 }));
+        songIds = (Array.isArray(j2 && j2.data) ? j2.data : [])
+          .map((x) => trackCatalogId(x) || String((x && x.id) || ''))
+          .filter(Boolean);
+      } catch (_) { /* fallback below */ }
+      if (!songIds.length) {
+        try {
+          const j3 = await apiFetch('/v1/me/library/artists/' + encodeURIComponent(id) + '/albums' +
+            qstr({ l: 'en-US', limit: 10 }));
+          const albums = (Array.isArray(j3 && j3.data) ? j3.data : []).map((x) => String((x && x.id) || '')).filter(Boolean);
+          if (albums.length) return { payload: { albums }, label: 'search: ' + name };
+        } catch (_) { /* give up */ }
+        return null;
+      }
+      return { payload: { songs: songIds }, autoplay: true, label: 'search: ' + name };
+    }
+    return null;
+  }
+
+  async function resolveQuery(p) {
+    const term = String(p.query || '').trim();
+    const kind = p.kind ? String(p.kind).toLowerCase() : null;
+    const lim = Math.min(Math.max(Number(p.limit) || 10, 1), 25);
+
+    if (kind === 'library') {
+      return await resolveLibraryQuery(term, lim);
+    }
+
+    // Version hints (live / acoustic / remix / instrumental) steer both the
+    // query term and candidate scoring below.
+    const version = p.version ? String(p.version).toLowerCase().trim() : null;
+    const vwords = version ? version.split(/[^a-z0-9]+/).filter((w) => w.length > 2) : [];
+    const types = kind ? plural(kind) : 'songs,albums,playlists,artists,stations';
+    const searchTerm = vwords.length ? (term + ' ' + version) : term;
+
+    const j = await apiFetch('/v1/catalog/' + storefrontId() + '/search' +
+      qstr({ term: searchTerm, types, l: 'en-US', limit: lim }));
+    const results = (j && j.results) || {};
+
+    const escRe = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const matchesVersion = (row) => {
+      const hay = String((row && row.attributes && row.attributes.name) || '').toLowerCase();
+      // Word-boundary match so "Alive"/"Olive" never false-match "live".
+      return vwords.some((w) => new RegExp('\\b' + escRe(w) + '\\b', 'i').test(hay));
+    };
+
+    const pick = (type) => {
+      const rows = (results[type] && results[type].data) || [];
+      if (!rows.length) return null;
+      if (vwords.length) {
+        const hit = rows.find(matchesVersion);
+        if (hit) return hit;
+      }
+      return rows[0];
     };
 
     let row = null;
@@ -1100,11 +1343,12 @@
     return hit ? { libraryPlaylist: hit, label: 'Favourite Songs' } : null;
   }
 
-  async function runPlan(mk, plan, p) {
+  async function runPlan(mk, plan, p, playGen) {
     if (plan.libraryPlaylist) {
       return await runLibraryPlaylist(mk, plan.libraryPlaylist, {
         shuffle: !!p.shuffle,
         label: plan.label,
+        playGen,
       });
     }
 
@@ -1113,7 +1357,17 @@
     for (const [k, v] of Object.entries(plan.payload || {})) {
       payload[k] = Array.isArray(v) ? v.slice() : v;
     }
-    if (p.shuffle) {
+
+    // A single-container play (one playlist/album/station/artist) cannot be
+    // shuffled by permuting a 1-element array: drive the player's shuffleMode
+    // instead (1 = on; 0 also clears stale shuffle state). Multi-song arrays
+    // are still shuffled with Fisher–Yates.
+    const wantShuffle = !!p.shuffle;
+    const containerOnly =
+      ['playlists', 'albums', 'artists', 'stations'].some(
+        (key) => Array.isArray(payload[key]) && payload[key].length === 1) &&
+      !(Array.isArray(payload.songs) && payload.songs.length > 1);
+    if (!containerOnly && wantShuffle) {
       for (const key of Object.keys(payload)) {
         if (Array.isArray(payload[key])) fisherYates(payload[key]);
       }
@@ -1124,9 +1378,25 @@
       try { mk.autoplayEnabled = true; } catch (_) { /* ignore */ }
     }
 
-    mk.setQueue(Object.assign({ startPlaying: true }, payload));
-    mk.play();
-    await waitPlaying(mk, 4500);
+    // M2/M4: queue without autoplay, apply shuffleMode BEFORE track 1 starts
+    // (1 only for driver-shuffled single containers; 0 when the array was
+    // already Fisher–Yates permuted or shuffle is off), then start playback
+    // bounded by a 5s race; waitPlaying decides success.
+    await mk.setQueue(Object.assign({ startPlaying: false }, payload));
+    if (mk && 'shuffleMode' in mk) {
+      try { mk.shuffleMode = (containerOnly && wantShuffle) ? 1 : 0; } catch (_) { /* ignore */ }
+    }
+    await Promise.race([
+      Promise.resolve(mk.play()).catch(() => {}),
+      sleep(5000),
+    ]);
+    const started = await waitPlaying(mk, 4500);
+    if (!started) {
+      try { Promise.resolve(mk.stop()).catch(() => {}); } catch (_) { /* ignore */ }
+      return { ok: false, error: 'playback_failed', label: plan.label };
+    }
+    const preview = previewOnlyResult(mk);
+    if (preview) return preview;
     return playResult(mk, plan.label);
   }
 
@@ -1135,6 +1405,9 @@
       const mk = getMk();
       if (!mk) return { ok: false, error: 'musickit_not_ready' };
       const p = params || {};
+      // M1: generation guard for background top-ups (see topUpLibraryPlaylist).
+      _playGen += 1;
+      const myGen = _playGen;
 
       // resumeOrFav without a query: resume, else Favourite Songs.
       if (p.resumeOrFav && !p.query && !p.ref) {
@@ -1145,7 +1418,7 @@
         }
         const plan = await favouriteSongsPlan();
         if (!plan) return { ok: false, error: 'favourite_songs_not_found' };
-        return await runPlan(mk, plan, p);
+        return await runPlan(mk, plan, p, myGen);
       }
 
       let plan = null;
@@ -1158,7 +1431,7 @@
       } else {
         return { ok: false, error: 'usage: play({ ref } | { query, kind?, shuffle?, version?, resumeOrFav? })' };
       }
-      return await runPlan(mk, plan, p);
+      return await runPlan(mk, plan, p, myGen);
     } catch (e) {
       return err(e);
     }
@@ -1415,17 +1688,24 @@
       const item = mk.nowPlayingItem;
       if (!item) return { ok: false, error: 'nothing_playing' };
 
-      const v = Number(value);
-      if (!isNum(v)) return { ok: false, error: 'value_must_be_number' };
+      // Number('') === 0 and Number(null) === 0 would silently mean "unrate";
+      // reject empty inputs explicitly before coercing.
+      if (value === null || value === undefined || value === '') {
+        return { ok: false, error: 'invalid_rating' };
+      }
+      const n = Number(value);
+      if (![-1, 0, 1].includes(n)) return { ok: false, error: 'invalid_rating' };
+      const v = n;
 
       const target = ratingTarget(item);
       if (!target) return { ok: false, error: 'no_rating_target' };
 
       const path = '/v1/me/ratings/' + target.kind + '/' + encodeURIComponent(target.id);
-      if (v > 0) {
-        await apiFetch(path, { method: 'PUT', body: { type: 'rating', attributes: { value: v } } });
-      } else {
+      if (v === 0) {
+        // Only an explicit 0 removes the rating; 1 and -1 are PUT values.
         await apiFetch(path, { method: 'DELETE' });
+      } else {
+        await apiFetch(path, { method: 'PUT', body: { type: 'rating', attributes: { value: v } } });
       }
 
       if (v === -1 && skipOnDislike !== false && typeof mk.skipToNextItem === 'function') {
@@ -1512,11 +1792,12 @@
       const out = [];
       for (const [type, group] of Object.entries(results)) {
         const rows = Array.isArray(group && group.data) ? group.data : [];
+        const sing = PLURAL_TO_SING[type] || type;
         for (const r of rows) {
           const a = (r && r.attributes) || {};
           out.push({
-            ref: 'catalog:' + type + ':' + String(r.id || ''),
-            type,
+            ref: 'catalog:' + sing + ':' + String(r.id || ''),
+            type: sing,
             id: String(r.id || ''),
             name: a.name || null,
             artist: a.artistName || null,
@@ -1531,11 +1812,58 @@
   }
 
   // ---------------------------------------------------------------------------
+  // Session info
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Account/page session info. Queries /v1/me/storefront and caches
+   * accountStorefront/defaultLanguageTag/supportedLanguageTags for the page
+   * lifetime (key 'storefront:v1') unless force === true. Never throws.
+   */
+  async function sessionInfo(force = false) {
+    const key = 'storefront:v1';
+    let info = force ? null : cget(key);
+    if (!info) {
+      info = { accountStorefront: null, defaultLanguageTag: null, supportedLanguageTags: [] };
+      try {
+        const j = await apiFetch('/v1/me/storefront');
+        const sf = Array.isArray(j && j.data) ? j.data[0] : null;
+        const a = (sf && sf.attributes) || {};
+        info = {
+          accountStorefront: (sf && sf.id) || null,
+          defaultLanguageTag: a.defaultLanguageTag || null,
+          supportedLanguageTags: Array.isArray(a.supportedLanguageTags) ? a.supportedLanguageTags : [],
+        };
+        cset(key, info, 0); // page-lifetime cache (no TTL)
+      } catch (_) { /* keep defaults */ }
+    }
+    const mk = getMk();
+    return {
+      pageUrl: W.location.href,
+      mkStorefront: (function () {
+        if (!mk) return null;
+        const cc = mk.storefrontCountryCode;
+        if (typeof cc === 'string' && /^[a-z]{2}$/i.test(cc)) return cc.toLowerCase();
+        const sid = mk.storefrontId;
+        if (typeof sid === 'string' && /^[a-z]{2}$/i.test(sid)) return sid.toLowerCase();
+        return null;
+      })(),
+      accountStorefront: info.accountStorefront,
+      defaultLanguageTag: info.defaultLanguageTag,
+      supportedLanguageTags: info.supportedLanguageTags,
+      isAuthorized: !!(mk && mk.isAuthorized),
+      previewOnly: !!(mk && mk.previewOnly),
+      bitrate: (mk && mk.bitrate) ?? null,
+    };
+  }
+
+  // ---------------------------------------------------------------------------
   // Export
   // ---------------------------------------------------------------------------
   const api = {
     __loaded: true,
-    __version: VERSION,
+    __hash: W.__tonearm_hash || null,
+    __version: W.__tonearm_hash || 'dev',
     _cache,
     state,
     browse,
@@ -1547,6 +1875,7 @@
     libraryAdd,
     playlistAdd,
     search,
+    sessionInfo,
   };
 
   W.__tonearm = api;

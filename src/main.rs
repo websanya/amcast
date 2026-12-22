@@ -9,6 +9,7 @@ mod http;
 mod mcp;
 mod musickit;
 mod refs;
+mod session;
 mod supervisor;
 mod voice;
 

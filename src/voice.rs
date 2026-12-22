@@ -102,13 +102,21 @@ fn say(lang: Lang, ru: &str, en: &str) -> String {
 fn normalize(text: &str) -> String {
     let lowered = text.to_lowercase();
     let mut out = String::with_capacity(lowered.len());
-    for ch in lowered.chars() {
+    let mut chars = lowered.chars().peekable();
+    let mut prev_digit = false;
+    while let Some(ch) = chars.next() {
         let c = if ch == 'ё' { 'е' } else { ch };
+        // Hyphenated decades ("80-х", "2000-х") stay joined so they match
+        // map keys like "80х" instead of splitting into "80 х".
+        if c == '-' && prev_digit && chars.peek().is_some_and(|n| matches!(n, 'х' | 'x')) {
+            continue;
+        }
         if c.is_alphanumeric() {
             out.push(c);
         } else {
             out.push(' ');
         }
+        prev_digit = c.is_ascii_digit();
     }
     let mut words: Vec<&str> = out.split_whitespace().collect();
     if words.first().copied() == Some("алиса") || words.first().copied() == Some("яндекс")
@@ -784,6 +792,17 @@ static GENRE_STATION_MAP: &[(&str, &str)] = &[
     ("2000х", "2000s"),
     ("нулевых", "2000s"),
     ("2000s", "2000s"),
+    ("00х", "2000s"),
+    ("70х", "70s"),
+    ("70s", "70s"),
+    ("60х", "60s"),
+    ("60s", "60s"),
+    ("50х", "50s"),
+    ("50s", "50s"),
+    ("10х", "2010s"),
+    ("10s", "2010s"),
+    ("20х", "2020s"),
+    ("20s", "2020s"),
 ];
 
 /// Interpret the tail of a "радио/станцию ..." phrase as a genre station:
@@ -808,6 +827,40 @@ fn genre_station_ref(target: &str) -> Option<String> {
         .map(|(_, genre)| format!("station:genre:{genre}"))
 }
 
+/// Named Apple Music radio stations. Matched against the full normalized
+/// phrase *before* the "apple music" service marker is stripped, so
+/// "включи apple music 1" routes to `radio:apple-music-1` instead of
+/// searching for a bare "1".
+fn named_radio_station_ref(q: &str) -> Option<String> {
+    let hit = |needle: &str| {
+        q.match_indices(needle).any(|(idx, _)| {
+            let before = q[..idx].chars().next_back();
+            let after = q[idx + needle.len()..].chars().next();
+            before.is_none_or(|c| !c.is_alphanumeric())
+                && after.is_none_or(|c| !c.is_alphanumeric())
+        })
+    };
+    if hit("apple music 1") || hit("радио 1") {
+        return Some("radio:apple-music-1".to_string());
+    }
+    if hit("apple music hits") || hit("радио хит") {
+        return Some("radio:hits".to_string());
+    }
+    if hit("apple music country") || hit("радио кантри") {
+        return Some("radio:country".to_string());
+    }
+    if hit("apple music club") || hit("радио клуб") {
+        return Some("radio:club".to_string());
+    }
+    if hit("apple music chill") || hit("радио чилл") || hit("радио чил") {
+        return Some("radio:chill".to_string());
+    }
+    if hit("apple music musica uno") || hit("musica uno") || hit("музика уно") {
+        return Some("radio:musica-uno".to_string());
+    }
+    None
+}
+
 fn match_semantic_ref(q: &str) -> Option<String> {
     if RE_REPLAY_ALL.is_match(q) {
         return Some("replay:all-time".to_string());
@@ -821,6 +874,15 @@ fn match_semantic_ref(q: &str) -> Option<String> {
         return Some("replay:latest".to_string());
     }
     let has = |needle: &str| q.contains(needle);
+    // Collision guard: ambiguous needles ("essentials", "детская") only match
+    // when nothing but music filler words surrounds them in the phrase, so
+    // "queen essentials" and "детская площадка" do not steal mix/mood refs.
+    let core: String = q
+        .split_whitespace()
+        .filter(|w| !RE_MUSIC_FILLER.is_match(w))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let only = |needle: &str| core == needle;
     if has("станция открытий") || has("станцию открытий") || has("discovery station")
     {
         return Some("station:discovery".to_string());
@@ -849,11 +911,11 @@ fn match_semantic_ref(q: &str) -> Option<String> {
     if has("микс друзей") || has("friends mix") {
         return Some("mix:friends".to_string());
     }
-    if has("микс избранного") || has("essentials") || has("favorites mix") {
+    if has("микс избранного") || only("essentials") || has("favorites mix") {
         return Some("mix:essentials".to_string());
     }
-    if has("apple music 1") || has("радио 1") {
-        return Some("radio:apple-music-1".to_string());
+    if let Some(radio) = named_radio_station_ref(q) {
+        return Some(radio);
     }
     if has("радио хит") || has("music hits") {
         return Some("radio:hits".to_string());
@@ -908,7 +970,7 @@ fn match_semantic_ref(q: &str) -> Option<String> {
     if has("для релакса") || has("для отдыха") {
         return Some("mood:relax".to_string());
     }
-    if has("детскую") || has("детская") {
+    if only("детскую") || only("детская") {
         return Some("mood:kids".to_string());
     }
     if let Some(caps) = RE_STATION_ART.captures(q)
@@ -1027,6 +1089,21 @@ fn parse_play_query(text: &str) -> Option<PlayIntent> {
         caps[1].to_string()
     } else if let Some(caps) = RE_EN_PLAY_TRAIL.captures(&norm) {
         caps[1].to_string()
+    } else if RE_MARKER.is_match(&norm)
+        && RE_VERB.is_match(&norm)
+        && let Some(ref_str) = named_radio_station_ref(&norm)
+    {
+        let shuffle = norm
+            .split_whitespace()
+            .any(|w| RE_SHUFFLE_WORD.is_match(w));
+        return Some(PlayIntent {
+            ref_str: Some(ref_str),
+            query: String::new(),
+            kind: None,
+            shuffle,
+            version: None,
+            resume_or_fav: false,
+        });
     } else if RE_MARKER.is_match(&norm) && RE_VERB.is_match(&norm) {
         let stripped = RE_VERB.replace(&norm, "");
         let stripped = RE_MARKER.replace_all(&stripped, " ");
@@ -1377,6 +1454,33 @@ async fn play_intent_response(
             };
             speech_response(req_active, lang, &text)
         }
+        Err(TonearmError::PreviewOnly(_)) => speech_response(
+            req_active,
+            lang,
+            &say(
+                lang,
+                "Трек доступен только в превью, оформи полную подписку.",
+                "This track is preview only; get the full subscription to play it.",
+            ),
+        ),
+        Err(TonearmError::StorefrontMismatch(_)) => speech_response(
+            req_active,
+            lang,
+            &say(
+                lang,
+                "Трек недоступен в этом регионе.",
+                "This track is not available in your region.",
+            ),
+        ),
+        Err(TonearmError::PlaybackFailed(_)) => speech_response(
+            req_active,
+            lang,
+            &say(
+                lang,
+                "Не удалось воспроизвести трек.",
+                "Couldn't play the track.",
+            ),
+        ),
         Err(_) => speech_response(
             req_active,
             lang,
@@ -2073,6 +2177,61 @@ mod tests {
         assert_eq!(parse_control_command("что было дальше в фильме"), None);
         assert_eq!(parse_control_command("let's play a game"), None);
         assert_eq!(parse_control_command("don't like it"), None);
+    }
+
+    #[test]
+    fn normalize_keeps_hyphenated_decades_joined() {
+        assert_eq!(normalize("80-х"), "80х");
+        assert_eq!(normalize("радио 2000-х"), "радио 2000х");
+        assert_eq!(normalize("включи 90-х"), "включи 90х");
+    }
+
+    #[test]
+    fn play_semantic_ref_hyphenated_decades() {
+        assert_eq!(station_ref("радио 80-х").as_deref(), Some("station:genre:80s"));
+        assert_eq!(station_ref("радио 90-х").as_deref(), Some("station:genre:90s"));
+        assert_eq!(
+            station_ref("радио 2000-х").as_deref(),
+            Some("station:genre:2000s")
+        );
+        assert_eq!(station_ref("радио 70-х").as_deref(), Some("station:genre:70s"));
+        assert_eq!(station_ref("радио 60-х").as_deref(), Some("station:genre:60s"));
+        assert_eq!(station_ref("радио 50-х").as_deref(), Some("station:genre:50s"));
+        assert_eq!(station_ref("радио 00-х").as_deref(), Some("station:genre:2000s"));
+        assert_eq!(station_ref("радио 10-х").as_deref(), Some("station:genre:2010s"));
+        assert_eq!(station_ref("радио 20-х").as_deref(), Some("station:genre:2020s"));
+    }
+
+    #[test]
+    fn play_question_without_verb_is_not_playback() {
+        assert!(parse_play_query("что такое apple music 1").is_none());
+        assert!(parse_play_query("что такое apple music hits").is_none());
+    }
+
+    #[test]
+    fn play_named_apple_music_radio_stations() {
+        let i = intent("включи apple music 1");
+        assert_eq!(i.ref_str.as_deref(), Some("radio:apple-music-1"));
+        assert!(i.query.is_empty());
+        let i = intent("включи apple music hits на эпл мьюзик");
+        assert_eq!(i.ref_str.as_deref(), Some("radio:hits"));
+        let i = intent("поставь apple music country");
+        assert_eq!(i.ref_str.as_deref(), Some("radio:country"));
+        let i = intent("включи apple music club на эпл мьюзик");
+        assert_eq!(i.ref_str.as_deref(), Some("radio:club"));
+        let i = intent("включи apple music chill");
+        assert_eq!(i.ref_str.as_deref(), Some("radio:chill"));
+        let i = intent("включи apple music musica uno");
+        assert_eq!(i.ref_str.as_deref(), Some("radio:musica-uno"));
+    }
+
+    #[test]
+    fn semantic_ref_guarded_substring_collisions() {
+        assert_eq!(station_ref("queen essentials"), None);
+        assert_eq!(station_ref("essentials").as_deref(), Some("mix:essentials"));
+        assert_eq!(station_ref("детская площадка"), None);
+        assert_eq!(station_ref("детскую музыку").as_deref(), Some("mood:kids"));
+        assert_eq!(station_ref("детская музыка").as_deref(), Some("mood:kids"));
     }
 
     #[test]

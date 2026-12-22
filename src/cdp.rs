@@ -111,11 +111,13 @@ impl CdpClient {
     }
 
     /// Makes sure `window.__tonearm` exists, injecting `runtime_js` when it
-    /// does not.
+    /// does not. The existing runtime is only reused when its build-time hash
+    /// matches `TONEARM_RUNTIME_HASH` (set by build.rs from js/musickit_runtime.js).
     pub async fn ensure_runtime(&self, runtime_js: &str) -> Result<()> {
-        let probe = "typeof window.__tonearm === 'object' && window.__tonearm && window.__tonearm.__version === '1.0.2'";
+        let hash = env!("TONEARM_RUNTIME_HASH");
+        let probe = ensure_runtime_hash_probe(hash);
         let present = self
-            .eval_json(probe, Duration::from_secs(15))
+            .eval_json(&probe, Duration::from_secs(15))
             .await?
             .as_bool()
             .unwrap_or(false);
@@ -123,7 +125,9 @@ impl CdpClient {
             return Ok(());
         }
         tracing::debug!("injecting the tonearm runtime");
-        let script = format!("{runtime_js}\n{probe}");
+        let script = format!(
+            "window.__tonearm_hash = '{hash}';\n{runtime_js}\nif (window.__tonearm) {{ window.__tonearm.__hash = '{hash}'; }}\n{probe}"
+        );
         let present = self
             .eval_json(&script, Duration::from_secs(45))
             .await?
@@ -251,6 +255,12 @@ impl CdpClient {
     }
 }
 
+/// The `Runtime.evaluate` probe confirming the page runtime was injected from
+/// the exact `js/musickit_runtime.js` this binary was built with.
+fn ensure_runtime_hash_probe(hash: &str) -> String {
+    format!("typeof window.__tonearm === 'object' && window.__tonearm && window.__tonearm.__hash === '{hash}'")
+}
+
 fn find_page_ws(targets: &[Value], url: &str) -> Option<String> {
     targets.iter().find_map(|t| {
         if t.get("type").and_then(Value::as_str) != Some("page") {
@@ -330,7 +340,19 @@ fn urlencode(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::url_matches;
+    use super::{ensure_runtime_hash_probe, url_matches};
+
+    #[test]
+    fn runtime_hash_probe_checks_build_hash() {
+        assert_eq!(
+            ensure_runtime_hash_probe("0123456789abcdef"),
+            "typeof window.__tonearm === 'object' && window.__tonearm && window.__tonearm.__hash === '0123456789abcdef'"
+        );
+        // build.rs always emits 16 lowercase hex chars.
+        let hash = env!("TONEARM_RUNTIME_HASH");
+        assert_eq!(hash.len(), 16);
+        assert!(hash.bytes().all(|b| b.is_ascii_hexdigit()));
+    }
 
     #[test]
     fn url_matches_exact() {

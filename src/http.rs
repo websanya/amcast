@@ -199,12 +199,30 @@ async fn healthz() -> Response {
 }
 
 async fn readyz(State(state): State<AppState>) -> Response {
-    if state.cdp().is_up().await {
+    let cdp_up = state.cdp().is_up().await;
+    let health = state.session_health();
+    if cdp_up && health.ready {
         json_reply(StatusCode::OK, json!({"ok": true, "ready": true}))
     } else {
+        let error = if !cdp_up {
+            "cdp not reachable".to_string()
+        } else {
+            health
+                .error
+                .clone()
+                .unwrap_or_else(|| "session not ready".to_string())
+        };
         json_reply(
             StatusCode::SERVICE_UNAVAILABLE,
-            json!({"ok": false, "ready": false, "error": "cdp not reachable"}),
+            json!({
+                "ok": false,
+                "ready": false,
+                "storefront": health.storefront,
+                "account_storefront": health.account_storefront,
+                "authorized": health.authorized,
+                "preview_only": health.preview_only,
+                "error": error,
+            }),
         )
     }
 }
@@ -447,6 +465,18 @@ fn error_response(err: &TonearmError) -> Response {
             json_reply(StatusCode::UNAUTHORIZED, json!({"error": "not_authorized"}))
         }
         TonearmError::NotFound => json_reply(StatusCode::NOT_FOUND, json!({"error": "not_found"})),
+        TonearmError::PreviewOnly(msg) => json_reply(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"ok": false, "error": msg, "code": "preview_only"}),
+        ),
+        TonearmError::StorefrontMismatch(msg) => json_reply(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"ok": false, "error": msg, "code": "storefront_mismatch"}),
+        ),
+        TonearmError::PlaybackFailed(msg) => json_reply(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"ok": false, "error": msg, "code": "playback_failed"}),
+        ),
         TonearmError::Other(msg) => json_reply(
             StatusCode::BAD_GATEWAY,
             json!({"error": "upstream", "message": msg}),

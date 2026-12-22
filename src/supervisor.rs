@@ -52,6 +52,8 @@ pub struct ChromeSupervisor {
     cdp: CdpClient,
     bus: Arc<Mp3Bus>,
     state: Mutex<RuntimeState>,
+    /// Last known session health; not ready until a session check ran.
+    session_health: Arc<std::sync::RwLock<crate::session::SessionHealth>>,
 }
 
 #[derive(Default)]
@@ -75,6 +77,9 @@ impl ChromeSupervisor {
             cdp,
             bus: Mp3Bus::new(),
             state: Mutex::new(RuntimeState::default()),
+            session_health: Arc::new(std::sync::RwLock::new(
+                crate::session::SessionHealth::default(),
+            )),
         }
     }
 
@@ -85,6 +90,45 @@ impl ChromeSupervisor {
 
     pub fn cdp(&self) -> &CdpClient {
         &self.cdp
+    }
+
+    /// The last known session health (storefront / preview state).
+    pub fn session_health(&self) -> crate::session::SessionHealth {
+        self.session_health
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Mark the session unhealthy after a runtime error detected by the
+    /// injected JS (e.g. preview-only playback or storefront mismatch) so
+    /// `/readyz` stops claiming ready=true immediately instead of waiting
+    /// for the next nightly restart.
+    pub fn mark_session_unhealthy(&self, preview_only: bool, error: String) {
+        let mut health = self
+            .session_health
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        health.ready = false;
+        if preview_only {
+            health.preview_only = true;
+        }
+        health.error = Some(error);
+    }
+
+    /// Mark the session healthy again: a successful full playback proves the
+    /// session recovered, so transient boot failures self-heal instead of
+    /// pinning `/readyz` to 503 until the nightly restart.
+    pub fn mark_session_healthy(&self) {
+        let mut health = self
+            .session_health
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !health.ready || health.preview_only || health.error.is_some() {
+            health.ready = true;
+            health.preview_only = false;
+            health.error = None;
+        }
     }
 
     /// Brings the whole stack up (idempotent while Chrome + capture are alive).
@@ -136,9 +180,34 @@ impl ChromeSupervisor {
         // 4. MP3 capture from the sink monitor into the bus.
         let capture = start_capture(&self.cfg.sink, self.cfg.bitrate_kbps, self.bus.clone())?;
         state.capture = Some(capture);
-        // 5. Music tab + MusicKit runtime injection.
-        self.cdp.ensure_tab(&self.cfg.music_url).await?;
+        // 5. Music tab: pin the persisted storefront when the start URL is
+        //    storefront-agnostic, then inject the runtime and check the session.
+        let persisted = crate::session::load_persisted(&self.cfg.user_data_dir);
+        let initial_url =
+            crate::session::resolve_initial_url(&self.cfg.music_url, persisted.as_ref());
+        self.cdp.ensure_tab(&initial_url).await?;
         self.cdp.ensure_runtime(&self.cfg.musickit_js).await?;
+        // 6. Session health. A not-ready session only warns: Chrome stays up
+        //    so /readyz can report the real reason (503 with detail).
+        let health = crate::session::ensure_session(
+            &self.cdp,
+            &self.cfg.music_url,
+            &self.cfg.musickit_js,
+            &self.cfg.user_data_dir,
+        )
+        .await;
+        if health.ready {
+            tracing::info!("session ready");
+        } else {
+            tracing::warn!(
+                error = health.error.as_deref().unwrap_or("session not ready"),
+                "session not ready, pipeline stays up"
+            );
+        }
+        *self
+            .session_health
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = health;
         tracing::info!("tonearm pipeline up");
         Ok(())
     }
@@ -146,6 +215,11 @@ impl ChromeSupervisor {
     async fn teardown_locked(&self, state: &mut MutexGuard<'_, RuntimeState>) {
         // Mute first so the teardown captures no more audio.
         let _ = set_monitor_mute(&self.cfg.sink, true);
+        *self
+            .session_health
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            crate::session::SessionHealth::default();
         if let Some(mut capture) = state.capture.take() {
             capture.stop().await;
         }

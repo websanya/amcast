@@ -38,6 +38,20 @@ pub enum RefError {
     InvalidFormat(String),
 }
 
+/// Normalize plural resource names to their singular form for backwards
+/// compatibility: songs -> song, albums -> album, playlists -> playlist,
+/// stations -> station, artists -> artist.
+fn singularize_resource(name: &str) -> &str {
+    match name {
+        "songs" => "song",
+        "albums" => "album",
+        "playlists" => "playlist",
+        "stations" => "station",
+        "artists" => "artist",
+        other => other,
+    }
+}
+
 impl SemanticRef {
     /// Parse a canonical language-agnostic semantic ref such as:
     /// - `mix:essentials`, `mix:new-music`, `mix:heavy-rotation`, `mix:get-up`, `mix:chill`, `mix:friends`
@@ -172,7 +186,8 @@ impl SemanticRef {
                 let (res, id) = rest_t
                     .split_once(':')
                     .ok_or_else(|| RefError::InvalidFormat(s.to_string()))?;
-                let res_l = res.trim().to_ascii_lowercase();
+                let res_low = res.trim().to_ascii_lowercase();
+                let res_l = singularize_resource(&res_low).to_string();
                 let id_t = id.trim();
                 if id_t.is_empty()
                     || !matches!(
@@ -319,5 +334,53 @@ mod tests {
         );
         assert!(SemanticRef::parse("bogus:123").is_err());
         assert!(SemanticRef::parse("replay:1999").is_err());
+    }
+
+    #[test]
+    fn plural_resource_names_normalize_to_singular() {
+        assert_eq!(
+            SemanticRef::parse("catalog:songs:12345").unwrap(),
+            SemanticRef::Catalog {
+                resource: "song".to_string(),
+                id: "12345".to_string(),
+            }
+        );
+        assert_eq!(
+            SemanticRef::parse("library:playlists:pl.1").unwrap(),
+            SemanticRef::Library {
+                resource: "playlist".to_string(),
+                id: "pl.1".to_string(),
+            }
+        );
+        assert_eq!(
+            SemanticRef::parse("catalog:albums:9").unwrap().canonical(),
+            "catalog:album:9"
+        );
+        assert_eq!(
+            SemanticRef::parse("library:stations:st1").unwrap().canonical(),
+            "library:station:st1"
+        );
+        assert_eq!(
+            SemanticRef::parse("catalog:artists:a1").unwrap().canonical(),
+            "catalog:artist:a1"
+        );
+        // Already-singular names pass through untouched.
+        assert_eq!(
+            SemanticRef::parse("catalog:song:7").unwrap().canonical(),
+            "catalog:song:7"
+        );
+        // Unknown resource names are still rejected.
+        assert!(SemanticRef::parse("catalog:tracks:1").is_err());
+    }
+
+    #[test]
+    fn uppercase_plural_resource_normalizes() {
+        assert_eq!(
+            SemanticRef::parse("catalog:ALBUMS:1").unwrap(),
+            SemanticRef::Catalog {
+                resource: "album".to_string(),
+                id: "1".to_string(),
+            }
+        );
     }
 }

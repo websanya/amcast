@@ -40,6 +40,12 @@ pub enum TonearmError {
     NotAuthorized,
     #[error("not found")]
     NotFound,
+    #[error("preview only: {0}")]
+    PreviewOnly(String),
+    #[error("storefront mismatch: {0}")]
+    StorefrontMismatch(String),
+    #[error("playback failed: {0}")]
+    PlaybackFailed(String),
     #[error("{0}")]
     Other(String),
 }
@@ -169,6 +175,11 @@ impl MusicKitService {
         &self.bus
     }
 
+    /// Session health reported by the supervisor (storefront / preview state).
+    pub fn session_health(&self) -> crate::session::SessionHealth {
+        self.supervisor.session_health()
+    }
+
     /// The shared play lock (also handed to the nightly Chrome restart).
     pub fn play_lock(&self) -> Arc<tokio::sync::Mutex<()>> {
         Arc::clone(&self.play_lock)
@@ -294,20 +305,41 @@ impl MusicKitService {
                 .get("error")
                 .and_then(Value::as_str)
                 .unwrap_or("error");
+            let detail = error_detail(&value, code);
             self.restore_mute();
             return match code {
                 "not_found" | "notfound" => Err(TonearmError::NotFound),
                 "not_authorized" | "notauthorized" | "unauthorized" => {
                     Err(TonearmError::NotAuthorized)
                 }
+                "preview_only" => {
+                    // Only latch unhealthy when the page itself reports
+                    // preview-only, never for a single short preview track.
+                    let session_preview = value
+                        .get("detail")
+                        .and_then(|d| d.get("sessionPreviewOnly"))
+                        .and_then(Value::as_bool)
+                        == Some(true);
+                    if session_preview {
+                        self.supervisor.mark_session_unhealthy(true, detail.clone());
+                    }
+                    Err(TonearmError::PreviewOnly(detail))
+                }
+                "storefront_mismatch" => {
+                    self.supervisor.mark_session_unhealthy(false, detail.clone());
+                    Err(TonearmError::StorefrontMismatch(detail))
+                }
+                "playback_failed" => Err(TonearmError::PlaybackFailed(detail)),
                 other => Err(TonearmError::Other(other.to_string())),
             };
         }
 
         // Success: cut the bus so clients resync at the discontinuity, then
-        // unmute and publish the new state.
+        // unmute and publish the new state. A successful full playback also
+        // proves the session is healthy — transient boot failures self-heal.
         let cut_seq = self.bus.mark_cut();
         set_monitor_mute(&self.config.pulse_sink, false);
+        self.supervisor.mark_session_healthy();
 
         let title = json_str(&value, "title");
         let artist = json_str(&value, "artist");
@@ -836,4 +868,44 @@ fn json_str(value: &Value, key: &str) -> Option<String> {
 
 fn now_unix() -> i64 {
     jiff::Timestamp::now().as_second()
+}
+
+/// Extract a JS error `detail` safely: a string detail passes through, any
+/// other JSON value (object/array/number/bool) is serialized compactly, and a
+/// missing/unusable detail falls back to the error code itself.
+fn error_detail(value: &Value, code: &str) -> String {
+    match value.get("detail") {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Object(_) | Value::Array(_) | Value::Number(_) | Value::Bool(_)) => {
+            serde_json::to_string(&value["detail"]).unwrap_or_else(|_| code.to_string())
+        }
+        _ => code.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn error_detail_handles_string_and_object() {
+        let s = json!({ "error": "preview_only", "detail": "plain detail" });
+        assert_eq!(error_detail(&s, "preview_only"), "plain detail");
+
+        let obj = json!({
+            "error": "preview_only",
+            "detail": {
+                "storefront": "tr",
+                "pageUrl": "https://music.apple.com/tr/search",
+                "duration": 30,
+                "catalogDurationMs": 220000
+            }
+        });
+        let d = error_detail(&obj, "preview_only");
+        assert!(d.contains("\"storefront\":\"tr\""), "got: {d}");
+        assert!(d.contains("\"catalogDurationMs\":220000"), "got: {d}");
+
+        let missing = json!({ "error": "playback_failed" });
+        assert_eq!(error_detail(&missing, "fallback_code"), "fallback_code");
+    }
 }
