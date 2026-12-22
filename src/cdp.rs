@@ -113,7 +113,7 @@ impl CdpClient {
     /// Makes sure `window.__tonearm` exists, injecting `runtime_js` when it
     /// does not.
     pub async fn ensure_runtime(&self, runtime_js: &str) -> Result<()> {
-        let probe = "typeof window.__tonearm === 'object' && window.__tonearm && window.__tonearm.__version === '1.0.1'";
+        let probe = "typeof window.__tonearm === 'object' && window.__tonearm && window.__tonearm.__version === '1.0.2'";
         let present = self
             .eval_json(probe, Duration::from_secs(15))
             .await?
