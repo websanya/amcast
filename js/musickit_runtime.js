@@ -658,6 +658,45 @@
     return [];
   }
 
+  /** Resolve `station:genre:<g>`: a catalog station whose name matches the
+   *  genre (exact-name non-live preferred), else an editorial (or first)
+   *  playlist. API errors propagate to the caller. */
+  async function genreStationPlan(g) {
+    const j = await apiFetch('/v1/catalog/' + storefrontId() + '/search' +
+      qstr({ term: g, types: 'stations,playlists', l: 'en-US', limit: 10 }));
+    const results = (j && j.results) || {};
+    const stations = (results.stations && results.stations.data) || [];
+    const playlists = (results.playlists && results.playlists.data) || [];
+
+    const label = (name) => 'station:genre:' + g + ' — ' + (name || g);
+
+    if (stations.length) {
+      const norm = (s) => String(s).toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+      const nameOf = (x) => String(
+        (x && x.attributes && (x.attributes.name || x.attributes.stationName)) || '');
+      const want = norm(g);
+      const named = stations.filter((x) => (' ' + norm(nameOf(x)) + ' ').includes(' ' + want + ' '));
+      const exact = named.filter((x) =>
+        [want, want + ' station', want + ' radio'].includes(norm(nameOf(x))));
+      const pick = exact.find((x) => !isLiveItem(x))
+                || named.find((x) => !isLiveItem(x))
+                || named[0];
+      if (pick) {
+        return { payload: { stations: [String(pick.id)] }, label: label(nameOf(pick)) };
+      }
+    }
+    if (playlists.length) {
+      const editorial = playlists.find(
+        (x) => x.attributes && x.attributes.playlistType === 'editorial');
+      const pick = editorial || playlists[0];
+      return {
+        payload: { playlists: [String(pick.id)] },
+        label: label((pick.attributes && pick.attributes.name) || null),
+      };
+    }
+    return null;
+  }
+
   /**
    * Resolve a canonical, language-agnostic ref to a setQueue plan.
    * Returns { payload, label, autoplay?, libraryPlaylist? } or null.
@@ -686,6 +725,11 @@
           const hit = (b.items || []).find((x) => x.ref === 'station:' + rest);
           if (!hit) return null;
           return { payload: { stations: [hit.id] }, label: 'station:' + rest };
+        }
+        if (rest.startsWith('genre:')) {
+          const g = rest.slice('genre:'.length).trim();
+          if (!g) return null;
+          return await genreStationPlan(g);
         }
         if (rest.startsWith('artist:') || rest.startsWith('song:')) {
           const isArtist = rest.startsWith('artist:');

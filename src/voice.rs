@@ -168,9 +168,14 @@ static RE_CHART_CITY: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?:чарт|топ(?:\s+100)?)\s+город\w*\s+(.+)").expect("RE_CHART_CITY compiles")
 });
 
+// Group 1 captures an explicit "групп*/артист*/исполнител*/пев*" keyword (if
+// spoken), group 2 the station target; the handler uses group 1 to skip genre
+// routing.
 static RE_STATION_ART: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?:станци\w*|радио)\s+(?:по\s+|групп\w*\s+|артист\w*\s+)?(.+)")
-        .expect("RE_STATION_ART compiles")
+    Regex::new(
+        r"(?:станци\w*|радио)\s+(?:(?:в|по)\s+(?:жанр\w*|стил\w*)\s+|жанр\w*\s+|по\s+)?(?:(групп\w*|артист\w*|исполнител\w*|пев(?:ец|ц\w*|иц\w*))\s+)?(.+)",
+    )
+    .expect("RE_STATION_ART compiles")
 });
 
 // ---------------------------------------------------------- kind words
@@ -512,6 +517,150 @@ fn control_action(ctrl: &VoiceControl) -> &'static str {
 
 // ------------------------------------------------------ semantic refs
 
+/// RU/EN genre phrases -> canonical genre slug for `station:genre:<g>` refs.
+/// Keys are normalized forms (lowercase, ё->е, punctuation -> spaces), the
+/// same shape [`normalize`] produces; matching is exact against the whole
+/// (filler-stripped) target.
+static GENRE_STATION_MAP: &[(&str, &str)] = &[
+    ("джаз", "jazz"),
+    ("джаза", "jazz"),
+    ("джазу", "jazz"),
+    ("jazz", "jazz"),
+    ("smooth jazz", "smooth jazz"),
+    ("смус джаз", "smooth jazz"),
+    ("рок", "rock"),
+    ("рока", "rock"),
+    ("року", "rock"),
+    ("rock", "rock"),
+    ("classic rock", "classic rock"),
+    ("классик рок", "classic rock"),
+    ("классический рок", "classic rock"),
+    ("indie rock", "indie rock"),
+    ("инди рок", "indie rock"),
+    ("hard rock", "hard rock"),
+    ("хард рок", "hard rock"),
+    ("alternative", "alternative"),
+    ("альтернатива", "alternative"),
+    ("альтернативной", "alternative"),
+    ("альтернативная", "alternative"),
+    ("punk", "punk"),
+    ("панк", "punk"),
+    ("панка", "punk"),
+    ("metal", "metal"),
+    ("металл", "metal"),
+    ("метал", "metal"),
+    ("металла", "metal"),
+    ("металлу", "metal"),
+    ("heavy metal", "heavy metal"),
+    ("хеви метал", "heavy metal"),
+    ("хэви метал", "heavy metal"),
+    ("хэви металл", "heavy metal"),
+    ("тяжелый метал", "heavy metal"),
+    ("тяжелый металл", "heavy metal"),
+    ("pop", "pop"),
+    ("поп", "pop"),
+    ("попса", "pop"),
+    ("попсы", "pop"),
+    ("k pop", "k-pop"),
+    ("кей поп", "k-pop"),
+    ("hip hop", "hip-hop"),
+    ("хип хоп", "hip-hop"),
+    ("rap", "rap"),
+    ("рэп", "rap"),
+    ("рэпа", "rap"),
+    ("реп", "rap"),
+    ("репа", "rap"),
+    ("r b", "r&b"),
+    ("rnb", "r&b"),
+    ("ар эн би", "r&b"),
+    ("soul", "soul"),
+    ("соул", "soul"),
+    ("соула", "soul"),
+    ("funk", "funk"),
+    ("фанк", "funk"),
+    ("фанка", "funk"),
+    ("electronic", "electronic"),
+    ("электронная", "electronic"),
+    ("электронной", "electronic"),
+    ("электроника", "electronic"),
+    ("электроники", "electronic"),
+    ("house", "house"),
+    ("хаус", "house"),
+    ("хауса", "house"),
+    ("techno", "techno"),
+    ("техно", "techno"),
+    ("trance", "trance"),
+    ("транс", "trance"),
+    ("транса", "trance"),
+    ("drum and bass", "drum and bass"),
+    ("драм энд бейс", "drum and bass"),
+    ("dubstep", "dubstep"),
+    ("дабстеп", "dubstep"),
+    ("ambient", "ambient"),
+    ("эмбиент", "ambient"),
+    ("synthwave", "synthwave"),
+    ("синтвейв", "synthwave"),
+    ("lo fi", "lo-fi"),
+    ("lofi", "lo-fi"),
+    ("лоу фай", "lo-fi"),
+    ("лоуфай", "lo-fi"),
+    ("chillout", "chillout"),
+    ("чиллаут", "chillout"),
+    ("chill", "chill"),
+    ("чилл", "chill"),
+    ("lounge", "lounge"),
+    ("лаунж", "lounge"),
+    ("classical", "classical"),
+    ("классическая", "classical"),
+    ("классической", "classical"),
+    ("классики", "classical"),
+    ("классика", "classical"),
+    ("blues", "blues"),
+    ("блюз", "blues"),
+    ("блюза", "blues"),
+    ("country", "country"),
+    ("кантри", "country"),
+    ("folk", "folk"),
+    ("фолк", "folk"),
+    ("indie", "indie"),
+    ("инди", "indie"),
+    ("reggae", "reggae"),
+    ("регги", "reggae"),
+    ("chanson", "chanson"),
+    ("шансон", "chanson"),
+    ("шансона", "chanson"),
+    ("soundtrack", "soundtracks"),
+    ("soundtracks", "soundtracks"),
+    ("саундтрек", "soundtracks"),
+    ("саундтреки", "soundtracks"),
+    ("disco", "disco"),
+    ("диско", "disco"),
+    ("latin", "latin"),
+    ("латино", "latin"),
+];
+
+/// Interpret the tail of a "радио/станцию ..." phrase as a genre station:
+/// strip a trailing "музыка/music" filler word, then map the remainder
+/// against [`GENRE_STATION_MAP`]. `None` when it is not a known genre.
+fn genre_station_ref(target: &str) -> Option<String> {
+    let mut words: Vec<&str> = target.split_whitespace().collect();
+    if words
+        .last()
+        .copied()
+        .is_some_and(|w| RE_MUSIC_FILLER.is_match(w))
+    {
+        words.pop();
+    }
+    let core = words.join(" ");
+    if core.is_empty() {
+        return None;
+    }
+    GENRE_STATION_MAP
+        .iter()
+        .find(|(key, _)| *key == core)
+        .map(|(_, genre)| format!("station:genre:{genre}"))
+}
+
 fn match_semantic_ref(q: &str) -> Option<String> {
     if RE_REPLAY_ALL.is_match(q) {
         return Some("replay:all-time".to_string());
@@ -616,10 +765,17 @@ fn match_semantic_ref(q: &str) -> Option<String> {
         return Some("mood:kids".to_string());
     }
     if let Some(caps) = RE_STATION_ART.captures(q)
-        && let Some(target) = caps.get(1)
+        && let Some(target) = caps.get(2)
     {
         let target = target.as_str().trim();
         if !target.is_empty() {
+            // An explicit "группы/артист" prefix means artist station, never genre.
+            let explicit_artist = caps.get(1).is_some();
+            if !explicit_artist
+                && let Some(genre_ref) = genre_station_ref(target)
+            {
+                return Some(genre_ref);
+            }
             return Some(format!("station:artist:{target}"));
         }
     }
@@ -1440,6 +1596,120 @@ mod tests {
     fn play_semantic_ref_station_artist() {
         let i = intent("включи станцию radiohead на эпл мьюзик");
         assert_eq!(i.ref_str.as_deref(), Some("station:artist:radiohead"));
+    }
+
+    #[test]
+    fn play_semantic_ref_station_genre_ru() {
+        let i = intent("включи радио джаз на эпл мьюзик");
+        assert_eq!(i.ref_str.as_deref(), Some("station:genre:jazz"));
+        let i = intent("включи радио рок на эпл мьюзик");
+        assert_eq!(i.ref_str.as_deref(), Some("station:genre:rock"));
+        let i = intent("включи радио лоуфай на эпл мьюзик");
+        assert_eq!(i.ref_str.as_deref(), Some("station:genre:lo-fi"));
+    }
+
+    #[test]
+    fn play_semantic_ref_station_genre_music_filler_stripped() {
+        let i = intent("поставь станцию классическая музыка на эпл мьюзик");
+        assert_eq!(i.ref_str.as_deref(), Some("station:genre:classical"));
+        let i = intent("включи радио electronic music на эпл мьюзик");
+        assert_eq!(i.ref_str.as_deref(), Some("station:genre:electronic"));
+    }
+
+    #[test]
+    fn play_semantic_ref_station_artist_explicit_prefix_overrides_genre() {
+        let i = intent("включи радио группы джаз на эпл мьюзик");
+        assert_eq!(i.ref_str.as_deref(), Some("station:artist:джаз"));
+        let i = intent("включи радио артист metallica на эпл мьюзик");
+        assert_eq!(i.ref_str.as_deref(), Some("station:artist:metallica"));
+    }
+
+    fn station_ref(text: &str) -> Option<String> {
+        match_semantic_ref(&normalize(text))
+    }
+
+    #[test]
+    fn play_semantic_ref_station_genre_inflected_forms() {
+        assert_eq!(
+            station_ref("станцию классической музыки").as_deref(),
+            Some("station:genre:classical")
+        );
+        assert_eq!(
+            station_ref("радио электронной музыки").as_deref(),
+            Some("station:genre:electronic")
+        );
+        assert_eq!(
+            station_ref("радио альтернативной музыки").as_deref(),
+            Some("station:genre:alternative")
+        );
+        assert_eq!(
+            station_ref("радио по джазу").as_deref(),
+            Some("station:genre:jazz")
+        );
+        assert_eq!(
+            station_ref("радио джаза").as_deref(),
+            Some("station:genre:jazz")
+        );
+        assert_eq!(
+            station_ref("станция рока").as_deref(),
+            Some("station:genre:rock")
+        );
+        assert_eq!(
+            station_ref("радио метал").as_deref(),
+            Some("station:genre:metal")
+        );
+        assert_eq!(
+            station_ref("радио электроника").as_deref(),
+            Some("station:genre:electronic")
+        );
+        assert_eq!(
+            station_ref("радио lofi").as_deref(),
+            Some("station:genre:lo-fi")
+        );
+        assert_eq!(
+            station_ref("радио хеви метал").as_deref(),
+            Some("station:genre:heavy metal")
+        );
+        assert_eq!(
+            station_ref("радио классический рок").as_deref(),
+            Some("station:genre:classic rock")
+        );
+        assert_eq!(
+            station_ref("радио латино").as_deref(),
+            Some("station:genre:latin")
+        );
+        assert_eq!(
+            station_ref("станцию в жанре джаз").as_deref(),
+            Some("station:genre:jazz")
+        );
+    }
+
+    #[test]
+    fn play_semantic_ref_station_artist_overrides_and_noncollision() {
+        assert_eq!(
+            station_ref("радио исполнителя джаз").as_deref(),
+            Some("station:artist:джаз")
+        );
+        assert_eq!(
+            station_ref("радио по группе кино").as_deref(),
+            Some("station:artist:кино")
+        );
+        assert_eq!(
+            station_ref("радио kid rock").as_deref(),
+            Some("station:artist:kid rock")
+        );
+    }
+
+    #[test]
+    fn genre_station_map_keys_are_normalized_and_unique() {
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for (key, _genre) in GENRE_STATION_MAP {
+            assert!(
+                seen.insert(*key),
+                "duplicate key in GENRE_STATION_MAP: {key:?}"
+            );
+            assert_eq!(normalize(key), *key, "un-normalized key: {key:?}");
+        }
     }
 
     #[test]

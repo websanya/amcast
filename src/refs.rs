@@ -7,6 +7,8 @@ pub enum SemanticRef {
     Mix { slug: String },
     PersonalStation,
     DiscoveryStation,
+    /// Genre radio station, e.g. `station:genre:lo-fi`.
+    GenreStation { genre: String },
     ArtistStation { target: String },
     SongStation { target: String },
     Radio { slug: String },
@@ -39,7 +41,7 @@ pub enum RefError {
 impl SemanticRef {
     /// Parse a canonical language-agnostic semantic ref such as:
     /// - `mix:essentials`, `mix:new-music`, `mix:heavy-rotation`, `mix:get-up`, `mix:chill`, `mix:friends`
-    /// - `station:personal`, `station:discovery`, `station:artist:<id|name>`, `station:song:<id|name>`
+    /// - `station:personal`, `station:discovery`, `station:genre:<genre>`, `station:artist:<id|name>`, `station:song:<id|name>`
     /// - `radio:apple-music-1`, `radio:hits`, `radio:country`, `radio:club`, `radio:chill`, `radio:musica-uno`
     /// - `replay:latest`, `replay:all-time`, `replay:2024`
     /// - `chart:top100:global`, `chart:top100:country`, `chart:city:<name>`, `chart:genre:<id|name>`
@@ -82,6 +84,13 @@ impl SemanticRef {
                 }
                 if low == "discovery" {
                     return Ok(Self::DiscoveryStation);
+                }
+                if let Some(genre) = rest_t.strip_prefix("genre:") {
+                    let g = genre.trim().to_lowercase();
+                    if g.is_empty() {
+                        return Err(RefError::InvalidFormat(s.to_string()));
+                    }
+                    return Ok(Self::GenreStation { genre: g });
                 }
                 if let Some(target) = rest_t.strip_prefix("artist:") {
                     let t = target.trim();
@@ -194,6 +203,7 @@ impl SemanticRef {
             Self::Mix { slug } => format!("mix:{slug}"),
             Self::PersonalStation => "station:personal".to_string(),
             Self::DiscoveryStation => "station:discovery".to_string(),
+            Self::GenreStation { genre } => format!("station:genre:{genre}"),
             Self::ArtistStation { target } => format!("station:artist:{target}"),
             Self::SongStation { target } => format!("station:song:{target}"),
             Self::Radio { slug } => format!("radio:{slug}"),
@@ -238,6 +248,32 @@ mod tests {
         assert_eq!(
             SemanticRef::parse("station:discovery").unwrap(),
             SemanticRef::DiscoveryStation
+        );
+        assert_eq!(
+            SemanticRef::parse("station:genre:lo-fi").unwrap(),
+            SemanticRef::GenreStation {
+                genre: "lo-fi".to_string()
+            }
+        );
+        assert_eq!(
+            SemanticRef::parse("station:genre:Jazz")
+                .unwrap()
+                .canonical(),
+            "station:genre:jazz"
+        );
+        assert!(SemanticRef::parse("station:genre:").is_err());
+        assert_eq!(
+            SemanticRef::parse("station:genre:r&b")
+                .unwrap()
+                .canonical(),
+            "station:genre:r&b"
+        );
+        assert!(SemanticRef::parse("station:genre:   ").is_err());
+        assert_eq!(
+            SemanticRef::parse("station:genre:Джаз")
+                .unwrap()
+                .canonical(),
+            "station:genre:джаз"
         );
         assert_eq!(
             SemanticRef::parse("station:artist:Meschera").unwrap(),
