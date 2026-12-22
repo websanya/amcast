@@ -20,7 +20,7 @@
   // ---------------------------------------------------------------------------
   const W = window;
   const PREV = W.__tonearm || null;
-  const VERSION = '1.0.1';
+  const VERSION = '1.0.2';
   if (PREV && PREV.__loaded === true && PREV.__version === VERSION) return PREV; // already loaded — keep caches
   const API = 'https://api.music.apple.com';
 
