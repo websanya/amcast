@@ -11,7 +11,7 @@
 - No DRM circumvention, no Chrome or Widevine repack, and no prebuilt container image.
 - Runs on official MusicKit JS v3 with your own subscription; personal, non-commercial use, ToS risk on the user.
 - Not affiliated with Apple Inc.
-- Release version `0.2.0`, last updated `2026-12-20`.
+- Release version `0.2.1`, last updated `2026-12-22`.
 
 ## Project pages
 - [tonearm landing (EN)](https://websanya.github.io/tonearm/): Overview, architecture cards, comparison table, quick start, and FAQ

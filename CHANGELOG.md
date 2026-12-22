@@ -2,6 +2,12 @@
 
 All notable changes to `tonearm` are documented in this file.
 
+## [0.2.1] - 2026-12-22
+
+### Security
+- Bounded `POST /mcp` request bodies to 64 KiB (`413 Payload Too Large`) and switched to a typed Axum `Json` extractor (`415 Unsupported Media Type` on missing `application/json`) before JSON-RPC deserialization.
+- Added direct GitHub Security Advisory reporting URL to `SECURITY.md`.
+
 ## [0.2.0] - 2026-12-20
 
 ### Added

@@ -2,7 +2,7 @@
 
 ## Reporting a Vulnerability
 
-Please report security vulnerabilities via **GitHub Private Vulnerability Reporting** in the repository's **Security** tab. Do **not** open public GitHub issues for security bugs.
+Please report security vulnerabilities via **GitHub Private Vulnerability Reporting** (<https://github.com/websanya/tonearm/security/advisories/new>). Do **not** open public GitHub issues for security bugs.
 
 ## Scope & Operational Security Notes
 
