@@ -57,7 +57,7 @@ pub struct Config {
     #[arg(
         long,
         env = "TONEARM_START_URL",
-        default_value = "https://music.apple.com/us/search"
+        default_value = "https://music.apple.com/search"
     )]
     pub start_url: String,
 

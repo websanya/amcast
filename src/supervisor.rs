@@ -41,7 +41,7 @@ impl Default for SupervisorConfig {
             remote_debugging_port: 9222,
             sink: "tonearm".to_string(),
             bitrate_kbps: 320,
-            music_url: "https://music.apple.com/us/search".to_string(),
+            music_url: "https://music.apple.com/search".to_string(),
             musickit_js: crate::musickit::RUNTIME_JS.to_string(),
         }
     }

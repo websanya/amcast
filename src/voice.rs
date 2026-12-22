@@ -637,6 +637,153 @@ static GENRE_STATION_MAP: &[(&str, &str)] = &[
     ("диско", "disco"),
     ("latin", "latin"),
     ("латино", "latin"),
+    // --- children's music ---
+    ("детское", "children's music"),
+    ("детские", "children's music"),
+    ("детские песни", "children's music"),
+    ("childrens", "children's music"),
+    ("children s", "children's music"),
+    // --- christian / gospel ---
+    ("христианская", "christian"),
+    ("христианской", "christian"),
+    ("госпел", "christian"),
+    ("christian", "christian"),
+    ("gospel", "christian"),
+    // --- dance / EDM ---
+    ("танцевальная", "dance"),
+    ("танцевальной", "dance"),
+    ("танцевальное", "dance"),
+    ("дэнс", "dance"),
+    ("денс", "dance"),
+    ("dance", "dance"),
+    ("edm", "dance"),
+    ("едм", "dance"),
+    // --- holiday ---
+    ("праздничная", "holiday"),
+    ("праздничной", "holiday"),
+    ("новогодняя", "holiday"),
+    ("новогодней", "holiday"),
+    ("рождественская", "holiday"),
+    ("рождественской", "holiday"),
+    ("holiday", "holiday"),
+    ("christmas", "holiday"),
+    // --- singer/songwriter ---
+    ("авторская", "singer songwriter"),
+    ("авторской", "singer songwriter"),
+    ("бардовская", "singer songwriter"),
+    ("бардовской", "singer songwriter"),
+    ("барды", "singer songwriter"),
+    ("singer songwriter", "singer songwriter"),
+    // --- acoustic ---
+    ("акустика", "acoustic"),
+    ("акустики", "acoustic"),
+    ("акустическая", "acoustic"),
+    ("акустической", "acoustic"),
+    ("acoustic", "acoustic"),
+    // --- worldwide / world music ---
+    ("этно", "worldwide"),
+    ("этника", "worldwide"),
+    ("этническая", "worldwide"),
+    ("этнической", "worldwide"),
+    ("мировая", "worldwide"),
+    ("мировой", "worldwide"),
+    ("world", "worldwide"),
+    ("worldwide", "worldwide"),
+    // --- dub ---
+    ("даб", "dub"),
+    ("даба", "dub"),
+    ("dub", "dub"),
+    ("даб техно", "dub techno"),
+    ("dub techno", "dub techno"),
+    // --- post-punk ---
+    ("пост панк", "post-punk"),
+    ("постпанк", "post-punk"),
+    ("пост панка", "post-punk"),
+    ("post punk", "post-punk"),
+    ("postpunk", "post-punk"),
+    // --- trip-hop ---
+    ("трип хоп", "trip-hop"),
+    ("трипхоп", "trip-hop"),
+    ("trip hop", "trip-hop"),
+    // --- jazz-hop ---
+    ("джаз хоп", "jazz-hop"),
+    ("jazz hop", "jazz-hop"),
+    // --- shoegaze / grunge / ska ---
+    ("шугейз", "shoegaze"),
+    ("shoegaze", "shoegaze"),
+    ("гранж", "grunge"),
+    ("гранжа", "grunge"),
+    ("grunge", "grunge"),
+    ("ска", "ska"),
+    ("ska", "ska"),
+    // --- bossa nova / afrobeats ---
+    ("босса нова", "bossa nova"),
+    ("боса нова", "bossa nova"),
+    ("bossa nova", "bossa nova"),
+    ("афробит", "afrobeats"),
+    ("афробитс", "afrobeats"),
+    ("afrobeats", "afrobeats"),
+    ("afrobeat", "afrobeats"),
+    // --- opera / new age ---
+    ("опера", "opera"),
+    ("оперы", "opera"),
+    ("оперная", "opera"),
+    ("оперной", "opera"),
+    ("opera", "opera"),
+    ("нью эйдж", "new age"),
+    ("new age", "new age"),
+    // --- deep house / progressive rock / psychedelic rock ---
+    ("дип хаус", "deep house"),
+    ("deep house", "deep house"),
+    ("прог рок", "progressive rock"),
+    ("прогрессив рок", "progressive rock"),
+    ("прогрессивный рок", "progressive rock"),
+    ("prog rock", "progressive rock"),
+    ("progressive rock", "progressive rock"),
+    ("психоделик рок", "psychedelic rock"),
+    ("психоделический рок", "psychedelic rock"),
+    ("psychedelic rock", "psychedelic rock"),
+    // --- indie pop / synth-pop / j-pop / reggaeton ---
+    ("инди поп", "indie pop"),
+    ("indie pop", "indie pop"),
+    ("синтпоп", "synth-pop"),
+    ("синт поп", "synth-pop"),
+    ("synth pop", "synth-pop"),
+    ("synthpop", "synth-pop"),
+    ("джей поп", "j-pop"),
+    ("j pop", "j-pop"),
+    ("jpop", "j-pop"),
+    ("реггетон", "reggaeton"),
+    ("reggaeton", "reggaeton"),
+    // --- instrumental / meditation ---
+    ("инструментальная", "instrumental"),
+    ("инструментальной", "instrumental"),
+    ("инструментал", "instrumental"),
+    ("instrumental", "instrumental"),
+    ("медитация", "meditation"),
+    ("медитации", "meditation"),
+    ("медитативная", "meditation"),
+    ("meditation", "meditation"),
+    // --- russian rock / pop / rap ---
+    ("русский рок", "russian rock"),
+    ("русского рока", "russian rock"),
+    ("russian rock", "russian rock"),
+    ("русский поп", "russian pop"),
+    ("русская попса", "russian pop"),
+    ("russian pop", "russian pop"),
+    ("русский рэп", "russian rap"),
+    ("русский реп", "russian rap"),
+    ("russian rap", "russian rap"),
+    // --- decades ---
+    ("80х", "80s"),
+    ("восьмидесятых", "80s"),
+    ("80s", "80s"),
+    ("90х", "90s"),
+    ("девяностых", "90s"),
+    ("90s", "90s"),
+    ("2000х", "2000s"),
+    ("нулевых", "2000s"),
+    ("2000s", "2000s"),
 ];
 
 /// Interpret the tail of a "радио/станцию ..." phrase as a genre station:
@@ -1710,6 +1857,42 @@ mod tests {
             );
             assert_eq!(normalize(key), *key, "un-normalized key: {key:?}");
         }
+    }
+
+    #[test]
+    fn genre_station_map_extended_genres() {
+        assert_eq!(
+            station_ref("радио даб").as_deref(),
+            Some("station:genre:dub")
+        );
+        assert_eq!(
+            station_ref("радио даб техно").as_deref(),
+            Some("station:genre:dub techno")
+        );
+        assert_eq!(
+            station_ref("радио дабстеп").as_deref(),
+            Some("station:genre:dubstep")
+        );
+        assert_eq!(
+            station_ref("радио танцевальная музыка").as_deref(),
+            Some("station:genre:dance")
+        );
+        assert_eq!(
+            station_ref("радио dance").as_deref(),
+            Some("station:genre:dance")
+        );
+        assert_eq!(
+            station_ref("станцию пост панк").as_deref(),
+            Some("station:genre:post-punk")
+        );
+        assert_eq!(
+            station_ref("радио 80х").as_deref(),
+            Some("station:genre:80s")
+        );
+        assert_eq!(
+            station_ref("радио русский рок").as_deref(),
+            Some("station:genre:russian rock")
+        );
     }
 
     #[test]

@@ -278,9 +278,39 @@ fn first_page_ws(targets: &[Value]) -> Option<String> {
 }
 
 fn url_matches(candidate: &str, wanted: &str) -> bool {
-    candidate == wanted
+    // Exact match, or `wanted` extended past a path/query/fragment boundary.
+    if candidate == wanted
         || candidate.strip_prefix(wanted).is_some_and(|rest| {
             rest.starts_with('/') || rest.starts_with('?') || rest.starts_with('#')
+        })
+    {
+        return true;
+    }
+    // Storefront auto-detection: when the wanted URL carries no storefront
+    // segment (e.g. `https://music.apple.com/search`), a candidate on any
+    // regional storefront (`https://music.apple.com/<cc>/<rest>`) also
+    // matches when the remainder continues the wanted path. A non-US Apple ID
+    // session lands Chrome on e.g. `https://music.apple.com/de/search`, which
+    // would otherwise never match the storefront-agnostic default.
+    let Some(wanted_path) = wanted.strip_prefix("https://music.apple.com/") else {
+        return false;
+    };
+    let Some(after_host) = candidate.strip_prefix("https://music.apple.com/") else {
+        return false;
+    };
+    let Some((storefront, rest)) = after_host.split_once('/') else {
+        return false;
+    };
+    storefront.len() == 2
+        && storefront.chars().all(|c| c.is_ascii_alphabetic())
+        && path_boundary_match(rest, wanted_path)
+}
+
+/// True when `rest` equals `wanted` or continues it on a `/`, `?` or `#` boundary.
+fn path_boundary_match(rest: &str, wanted: &str) -> bool {
+    rest == wanted
+        || rest.strip_prefix(wanted).is_some_and(|tail| {
+            tail.starts_with('/') || tail.starts_with('?') || tail.starts_with('#')
         })
 }
 
@@ -296,4 +326,93 @@ fn urlencode(value: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::url_matches;
+
+    #[test]
+    fn url_matches_exact() {
+        assert!(url_matches(
+            "https://music.apple.com/search",
+            "https://music.apple.com/search"
+        ));
+        assert!(url_matches(
+            "https://music.apple.com/us/search",
+            "https://music.apple.com/us/search"
+        ));
+    }
+
+    #[test]
+    fn url_matches_prefix_boundaries() {
+        assert!(url_matches(
+            "https://music.apple.com/search/rock",
+            "https://music.apple.com/search"
+        ));
+        assert!(url_matches(
+            "https://music.apple.com/search?term=queen",
+            "https://music.apple.com/search"
+        ));
+        assert!(url_matches(
+            "https://music.apple.com/search#results",
+            "https://music.apple.com/search"
+        ));
+        // A word continuing past the boundary without a delimiter is not a match.
+        assert!(!url_matches(
+            "https://music.apple.com/searching",
+            "https://music.apple.com/search"
+        ));
+    }
+
+    #[test]
+    fn url_matches_storefront_auto_detection() {
+        // The default wanted URL is storefront-agnostic: any 2-letter
+        // storefront in the candidate matches as long as the path continues.
+        assert!(url_matches(
+            "https://music.apple.com/us/search",
+            "https://music.apple.com/search"
+        ));
+        assert!(url_matches(
+            "https://music.apple.com/de/search",
+            "https://music.apple.com/search"
+        ));
+        assert!(url_matches(
+            "https://music.apple.com/gb/search?term=queen",
+            "https://music.apple.com/search"
+        ));
+        assert!(url_matches(
+            "https://music.apple.com/fr/search/rock",
+            "https://music.apple.com/search"
+        ));
+    }
+
+    #[test]
+    fn url_matches_storefront_does_not_leak() {
+        // A different path under a storefront: no match.
+        assert!(!url_matches(
+            "https://music.apple.com/us/browse",
+            "https://music.apple.com/search"
+        ));
+        // Storefront root without the wanted path: no match.
+        assert!(!url_matches(
+            "https://music.apple.com/us",
+            "https://music.apple.com/search"
+        ));
+        // A first segment that is not 2 letters is not a storefront.
+        assert!(!url_matches(
+            "https://music.apple.com/album/123456",
+            "https://music.apple.com/search"
+        ));
+        // Pinned storefronts stay pinned: another storefront does not match.
+        assert!(!url_matches(
+            "https://music.apple.com/de/search",
+            "https://music.apple.com/us/search"
+        ));
+        // Other hosts never match.
+        assert!(!url_matches(
+            "https://example.com/search",
+            "https://music.apple.com/search"
+        ));
+    }
 }
