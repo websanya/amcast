@@ -17,6 +17,7 @@ use tokio::task::JoinHandle;
 use crate::audio::{Mp3Bus, set_monitor_mute};
 use crate::cdp::CdpClient;
 use crate::config::Config;
+use crate::facet::PlayFacets;
 use crate::refs::SemanticRef;
 use crate::supervisor::ChromeSupervisor;
 
@@ -78,6 +79,12 @@ pub struct PlayRequest {
     /// Bare catalog/library id.
     #[serde(default)]
     pub id: Option<String>,
+    /// Canonical EN search candidates (voice compositional facets).
+    #[serde(default)]
+    pub queries: Vec<String>,
+    /// Compositional facets extracted from the voice query.
+    #[serde(default)]
+    pub facets: Option<PlayFacets>,
 }
 
 /// `POST /v1/play` success body.
@@ -285,6 +292,12 @@ impl MusicKitService {
         if let Some(id) = req.id.as_deref().map(str::trim).filter(|i| !i.is_empty()) {
             params["id"] = json!(id);
         }
+        if !req.queries.is_empty() {
+            params["queries"] = json!(req.queries);
+        }
+        if let Some(ref f) = req.facets {
+            params["facets"] = json!(f);
+        }
 
         let value = match self
             .eval(
@@ -326,7 +339,8 @@ impl MusicKitService {
                     Err(TonearmError::PreviewOnly(detail))
                 }
                 "storefront_mismatch" => {
-                    self.supervisor.mark_session_unhealthy(false, detail.clone());
+                    self.supervisor
+                        .mark_session_unhealthy(false, detail.clone());
                     Err(TonearmError::StorefrontMismatch(detail))
                 }
                 "playback_failed" => Err(TonearmError::PlaybackFailed(detail)),

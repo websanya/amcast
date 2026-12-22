@@ -64,11 +64,13 @@ pub fn resolve_initial_url(start_url: &str, persisted: Option<&PersistedSession>
     // The first segment ends at '/', '?' or '#', so query-anchored URLs like
     // "https://music.apple.com/us?l=en" count as already pinned.
     let (first_segment, tail) = match after_host.find(['/', '?', '#']) {
-        Some(idx) => (&after_host[..idx], Some((&after_host[idx..idx + 1], &after_host[idx + 1..]))),
+        Some(idx) => (
+            &after_host[..idx],
+            Some((&after_host[idx..idx + 1], &after_host[idx + 1..])),
+        ),
         None => (after_host, None),
     };
-    let pinned = first_segment.len() == 2
-        && first_segment.bytes().all(|b| b.is_ascii_alphabetic());
+    let pinned = first_segment.len() == 2 && first_segment.bytes().all(|b| b.is_ascii_alphabetic());
     if pinned {
         return start_url.to_string();
     }
@@ -94,9 +96,8 @@ pub fn load_persisted(profile_dir: &Path) -> Option<PersistedSession> {
 /// owner-only on unix. Invalid storefronts are rejected up front.
 pub fn save_persisted(profile_dir: &Path, session: &PersistedSession) -> anyhow::Result<()> {
     let session = PersistedSession {
-        storefront: normalize_storefront(&session.storefront).ok_or_else(|| {
-            anyhow::anyhow!("invalid storefront: {:?}", session.storefront)
-        })?,
+        storefront: normalize_storefront(&session.storefront)
+            .ok_or_else(|| anyhow::anyhow!("invalid storefront: {:?}", session.storefront))?,
         default_language_tag: session.default_language_tag.clone(),
         supported_language_tags: session.supported_language_tags.clone(),
     };
@@ -178,9 +179,10 @@ pub async fn ensure_session(
     // Storefront mismatch or preview-only: land ONCE on the account's own
     // storefront and re-check with a polled forced sessionInfo.
     let redirect = health.authorized
-        && health.account_storefront.as_deref().is_some_and(|acct| {
-            health.storefront.as_deref() != Some(acct) || health.preview_only
-        });
+        && health
+            .account_storefront
+            .as_deref()
+            .is_some_and(|acct| health.storefront.as_deref() != Some(acct) || health.preview_only);
     if redirect {
         let acct = health.account_storefront.clone().unwrap_or_default();
         let target = format!("https://music.apple.com/{acct}/search");
@@ -313,7 +315,9 @@ fn finalize(health: &mut SessionHealth) {
     } else {
         let expected = health.account_storefront.as_deref().unwrap_or("none");
         let got = health.storefront.as_deref().unwrap_or("none");
-        Some(format!("storefront_mismatch: expected {expected}, got {got}"))
+        Some(format!(
+            "storefront_mismatch: expected {expected}, got {got}"
+        ))
     };
 }
 
@@ -361,7 +365,10 @@ mod tests {
             "https://music.apple.com/tr/search"
         );
         assert_eq!(
-            resolve_initial_url("https://music.apple.com/search?term=queen", Some(&persisted)),
+            resolve_initial_url(
+                "https://music.apple.com/search?term=queen",
+                Some(&persisted)
+            ),
             "https://music.apple.com/tr/search?term=queen"
         );
         assert_eq!(

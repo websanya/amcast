@@ -4,28 +4,52 @@ use thiserror::Error;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SemanticRef {
-    Mix { slug: String },
+    Mix {
+        slug: String,
+    },
     PersonalStation,
     DiscoveryStation,
     /// Genre radio station, e.g. `station:genre:lo-fi`.
-    GenreStation { genre: String },
-    ArtistStation { target: String },
-    SongStation { target: String },
-    Radio { slug: String },
+    GenreStation {
+        genre: String,
+    },
+    ArtistStation {
+        target: String,
+    },
+    SongStation {
+        target: String,
+    },
+    Radio {
+        slug: String,
+    },
     ReplayLatest,
     ReplayAllTime,
-    ReplayYear { year: u16 },
+    ReplayYear {
+        year: u16,
+    },
     ChartTop100Global,
     ChartTop100Country,
-    ChartCity { city: String },
-    ChartGenre { genre: String },
+    ChartCity {
+        city: String,
+    },
+    ChartGenre {
+        genre: String,
+    },
     HistoryRecentTracks,
     HistoryRecent,
     HistoryHeavyRotation,
     HistoryRecentlyAdded,
-    Mood { slug: String },
-    Catalog { resource: String, id: String },
-    Library { resource: String, id: String },
+    Mood {
+        slug: String,
+    },
+    Catalog {
+        resource: String,
+        id: String,
+    },
+    Library {
+        resource: String,
+        id: String,
+    },
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -278,9 +302,7 @@ mod tests {
         );
         assert!(SemanticRef::parse("station:genre:").is_err());
         assert_eq!(
-            SemanticRef::parse("station:genre:r&b")
-                .unwrap()
-                .canonical(),
+            SemanticRef::parse("station:genre:r&b").unwrap().canonical(),
             "station:genre:r&b"
         );
         assert!(SemanticRef::parse("station:genre:   ").is_err());
@@ -357,11 +379,15 @@ mod tests {
             "catalog:album:9"
         );
         assert_eq!(
-            SemanticRef::parse("library:stations:st1").unwrap().canonical(),
+            SemanticRef::parse("library:stations:st1")
+                .unwrap()
+                .canonical(),
             "library:station:st1"
         );
         assert_eq!(
-            SemanticRef::parse("catalog:artists:a1").unwrap().canonical(),
+            SemanticRef::parse("catalog:artists:a1")
+                .unwrap()
+                .canonical(),
             "catalog:artist:a1"
         );
         // Already-singular names pass through untouched.

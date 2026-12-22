@@ -46,7 +46,7 @@ const TOOL_NAMES: [&str; 7] = [
 ];
 
 /// Categories accepted by `tonearm_browse`.
-const BROWSE_CATEGORIES: [&str; 8] = [
+const BROWSE_CATEGORIES: [&str; 9] = [
     "mixes",
     "stations",
     "radio",
@@ -55,6 +55,7 @@ const BROWSE_CATEGORIES: [&str; 8] = [
     "history",
     "moods",
     "playlists",
+    "genres",
 ];
 
 // ---------------------------------------------------------------- envelopes
@@ -377,7 +378,7 @@ fn tool_definitions() -> Value {
                         "type": "string",
                         "enum": [
                             "mixes", "stations", "radio", "replay",
-                            "charts", "history", "moods", "playlists"
+                            "charts", "history", "moods", "playlists", "genres"
                         ]
                     }
                 },
@@ -502,6 +503,8 @@ async fn tonearm_play(state: &AppState, args: &Value) -> ToolOutcome {
         resume_or_fav,
         url: None,
         id: None,
+        queries: Vec::new(),
+        facets: None,
     };
     match state.play(req).await {
         Ok(resp) => {

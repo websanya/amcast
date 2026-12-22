@@ -10,6 +10,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::facet::{PlayFacets, build_queries, parse_facets};
 use crate::musickit::{ControlRequest, HubState, MusicKitService, PlayRequest, TonearmError};
 
 // ---------------------------------------------------------------- structs
@@ -476,6 +477,8 @@ pub(crate) struct PlayIntent {
     pub shuffle: bool,
     pub version: Option<String>,
     pub resume_or_fav: bool,
+    pub queries: Vec<String>,
+    pub facets: Option<PlayFacets>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -980,9 +983,7 @@ fn match_semantic_ref(q: &str) -> Option<String> {
         if !target.is_empty() {
             // An explicit "группы/артист" prefix means artist station, never genre.
             let explicit_artist = caps.get(1).is_some();
-            if !explicit_artist
-                && let Some(genre_ref) = genre_station_ref(target)
-            {
+            if !explicit_artist && let Some(genre_ref) = genre_station_ref(target) {
                 return Some(genre_ref);
             }
             return Some(format!("station:artist:{target}"));
@@ -994,6 +995,68 @@ fn match_semantic_ref(q: &str) -> Option<String> {
 // ------------------------------------------------------- play parsing
 
 fn build_intent(q: &str) -> PlayIntent {
+    // Compositional Facet Path: when every token is accounted for and at
+    // least two facet slots are populated (genre/era/mood/region), route to
+    // the JS runtime with structured facets instead of a semantic ref. This
+    // runs *before* match_semantic_ref so "радио рок нулевых" never becomes
+    // station:artist:рок нулевых. Single-facet legacy shortcuts ("радио
+    // джаз", "музыку для сна") fall through to match_semantic_ref untouched.
+    let mut kind: Option<&'static str> = None;
+    let mut version: Option<&'static str> = None;
+    let mut shuffle = false;
+    let mut facet_tokens: Vec<&str> = Vec::new();
+    for word in q.split_whitespace() {
+        if RE_SHUFFLE_WORD.is_match(word) {
+            shuffle = true;
+        } else if RE_ALBUM_WORD.is_match(word) && kind.is_none() {
+            kind = Some("album");
+        } else if RE_PLAYLIST_WORD.is_match(word) && kind.is_none() {
+            kind = Some("playlist");
+        } else if RE_ARTIST_WORD.is_match(word) && kind.is_none() {
+            kind = Some("artist");
+        } else if RE_SONG_WORD.is_match(word) && kind.is_none() {
+            kind = Some("song");
+        } else if RE_VERSION_FILLER.is_match(word) {
+            // Skip filler word "версию/version".
+        } else if RE_ACOUSTIC.is_match(word) && version.is_none() {
+            version = Some("acoustic");
+        } else if RE_LIVE_WORD.is_match(word) && version.is_none() {
+            version = Some("live");
+        } else if RE_REMIX_WORD.is_match(word) && version.is_none() {
+            version = Some("remix");
+        } else if RE_INSTRUMENTAL.is_match(word) && version.is_none() {
+            version = Some("instrumental");
+        } else {
+            facet_tokens.push(word);
+        }
+    }
+    let facet_input = facet_tokens.join(" ");
+    let pf = parse_facets(&facet_input);
+    // version.is_none(): an explicit version word ("acoustic"/"live"/...)
+    // must survive to the plain-query path instead of being swallowed by the
+    // compositional facet path.
+    if matches!(kind, None | Some("playlist"))
+        && version.is_none()
+        && pf.residual.is_empty()
+        && pf.matched_count >= 2
+    {
+        let kind = if pf.facets.station_requested {
+            Some("station".to_string())
+        } else {
+            kind.map(str::to_string)
+                .or_else(|| Some("playlist".to_string()))
+        };
+        return PlayIntent {
+            ref_str: None,
+            query: String::new(),
+            kind,
+            shuffle,
+            version: version.map(str::to_string),
+            resume_or_fav: false,
+            queries: build_queries(&pf.facets, &facet_input),
+            facets: Some(pf.facets),
+        };
+    }
     if let Some(ref_str) = match_semantic_ref(q) {
         let shuffle = q.split_whitespace().any(|w| RE_SHUFFLE_WORD.is_match(w));
         return PlayIntent {
@@ -1003,6 +1066,8 @@ fn build_intent(q: &str) -> PlayIntent {
             shuffle,
             version: None,
             resume_or_fav: false,
+            queries: Vec::new(),
+            facets: None,
         };
     }
     let mut kind: Option<&'static str> = None;
@@ -1073,6 +1138,8 @@ fn build_intent(q: &str) -> PlayIntent {
         shuffle,
         version: version.map(str::to_string),
         resume_or_fav,
+        queries: Vec::new(),
+        facets: None,
     }
 }
 
@@ -1093,9 +1160,7 @@ fn parse_play_query(text: &str) -> Option<PlayIntent> {
         && RE_VERB.is_match(&norm)
         && let Some(ref_str) = named_radio_station_ref(&norm)
     {
-        let shuffle = norm
-            .split_whitespace()
-            .any(|w| RE_SHUFFLE_WORD.is_match(w));
+        let shuffle = norm.split_whitespace().any(|w| RE_SHUFFLE_WORD.is_match(w));
         return Some(PlayIntent {
             ref_str: Some(ref_str),
             query: String::new(),
@@ -1103,6 +1168,8 @@ fn parse_play_query(text: &str) -> Option<PlayIntent> {
             shuffle,
             version: None,
             resume_or_fav: false,
+            queries: Vec::new(),
+            facets: None,
         });
     } else if RE_MARKER.is_match(&norm) && RE_VERB.is_match(&norm) {
         let stripped = RE_VERB.replace(&norm, "");
@@ -1116,6 +1183,8 @@ fn parse_play_query(text: &str) -> Option<PlayIntent> {
             shuffle: false,
             version: None,
             resume_or_fav: true,
+            queries: Vec::new(),
+            facets: None,
         });
     } else {
         return None;
@@ -1391,6 +1460,8 @@ async fn play_intent_response(
         resume_or_fav: intent.resume_or_fav,
         url: None,
         id: None,
+        queries: intent.queries.clone(),
+        facets: intent.facets.clone(),
     };
     match service.play(play_req).await {
         Ok(resp) => {
@@ -2188,18 +2259,42 @@ mod tests {
 
     #[test]
     fn play_semantic_ref_hyphenated_decades() {
-        assert_eq!(station_ref("радио 80-х").as_deref(), Some("station:genre:80s"));
-        assert_eq!(station_ref("радио 90-х").as_deref(), Some("station:genre:90s"));
+        assert_eq!(
+            station_ref("радио 80-х").as_deref(),
+            Some("station:genre:80s")
+        );
+        assert_eq!(
+            station_ref("радио 90-х").as_deref(),
+            Some("station:genre:90s")
+        );
         assert_eq!(
             station_ref("радио 2000-х").as_deref(),
             Some("station:genre:2000s")
         );
-        assert_eq!(station_ref("радио 70-х").as_deref(), Some("station:genre:70s"));
-        assert_eq!(station_ref("радио 60-х").as_deref(), Some("station:genre:60s"));
-        assert_eq!(station_ref("радио 50-х").as_deref(), Some("station:genre:50s"));
-        assert_eq!(station_ref("радио 00-х").as_deref(), Some("station:genre:2000s"));
-        assert_eq!(station_ref("радио 10-х").as_deref(), Some("station:genre:2010s"));
-        assert_eq!(station_ref("радио 20-х").as_deref(), Some("station:genre:2020s"));
+        assert_eq!(
+            station_ref("радио 70-х").as_deref(),
+            Some("station:genre:70s")
+        );
+        assert_eq!(
+            station_ref("радио 60-х").as_deref(),
+            Some("station:genre:60s")
+        );
+        assert_eq!(
+            station_ref("радио 50-х").as_deref(),
+            Some("station:genre:50s")
+        );
+        assert_eq!(
+            station_ref("радио 00-х").as_deref(),
+            Some("station:genre:2000s")
+        );
+        assert_eq!(
+            station_ref("радио 10-х").as_deref(),
+            Some("station:genre:2010s")
+        );
+        assert_eq!(
+            station_ref("радио 20-х").as_deref(),
+            Some("station:genre:2020s")
+        );
     }
 
     #[test]
@@ -2235,9 +2330,106 @@ mod tests {
     }
 
     #[test]
+    fn play_compositional_facets_2000s_rock() {
+        let i = intent("включи рок нулевых в эпл мьюзик");
+        assert_eq!(i.ref_str, None);
+        let facets = i.facets.as_ref().expect("facets");
+        assert_eq!(facets.genre.as_deref(), Some("rock"));
+        assert_eq!(facets.era.as_deref(), Some("2000s"));
+        assert!(!facets.station_requested);
+        assert_eq!(i.queries.first().map(String::as_str), Some("2000s rock"));
+        assert_eq!(i.kind.as_deref(), Some("playlist"));
+        assert_eq!(i.query, "");
+        assert!(!i.resume_or_fav);
+    }
+
+    #[test]
+    fn play_compositional_facets_playlist_kind() {
+        let i = intent("включи плейлист рок нулевых в эпл мьюзик");
+        let facets = i.facets.as_ref().expect("facets");
+        assert_eq!(facets.genre.as_deref(), Some("rock"));
+        assert_eq!(facets.era.as_deref(), Some("2000s"));
+        assert_eq!(i.kind.as_deref(), Some("playlist"));
+        assert_eq!(i.ref_str, None);
+    }
+
+    #[test]
+    fn play_compositional_facets_station_word() {
+        let i = intent("включи радио рок нулевых в эпл мьюзик");
+        assert_ne!(i.ref_str.as_deref(), Some("station:artist:рок нулевых"));
+        let facets = i.facets.as_ref().expect("facets");
+        assert_eq!(facets.genre.as_deref(), Some("rock"));
+        assert_eq!(facets.era.as_deref(), Some("2000s"));
+        assert!(facets.station_requested);
+        assert_eq!(i.kind.as_deref(), Some("station"));
+        assert_eq!(i.queries.first().map(String::as_str), Some("2000s rock"));
+    }
+
+    #[test]
+    fn play_compositional_facets_genre_mood() {
+        let i = intent("включи инди для бега на apple music");
+        let facets = i.facets.as_ref().expect("facets");
+        assert_eq!(facets.genre.as_deref(), Some("indie"));
+        assert_eq!(facets.mood.as_deref(), Some("running"));
+        assert_eq!(i.ref_str, None);
+        assert_eq!(i.queries.first().map(String::as_str), Some("indie running"));
+    }
+
+    #[test]
+    fn play_compositional_facets_region_genre() {
+        let i = intent("включи бразильский джаз в эпл мьюзик");
+        let facets = i.facets.as_ref().expect("facets");
+        assert_eq!(facets.region.as_deref(), Some("brazilian"));
+        assert_eq!(facets.genre.as_deref(), Some("jazz"));
+        assert_eq!(
+            i.queries.first().map(String::as_str),
+            Some("brazilian jazz")
+        );
+        assert_eq!(i.ref_str, None);
+    }
+
+    #[test]
+    fn play_compositional_facets_non_regression() {
+        // Explicit artist prefix still wins over facets.
+        let i = intent("включи радио группы рок острова в эпл мьюзик");
+        assert_eq!(i.ref_str.as_deref(), Some("station:artist:рок острова"));
+        assert_eq!(i.facets, None);
+        // Unknown words stay a plain query (Residual Guard).
+        let i = intent("включи рокот космодрома в эпл мьюзик");
+        assert_eq!(i.ref_str, None);
+        assert_eq!(i.facets, None);
+        assert_eq!(i.query, "рокот космодрома");
+        // Single-facet legacy shortcuts are untouched.
+        let i = intent("включи радио джаз на эпл мьюзик");
+        assert_eq!(i.ref_str.as_deref(), Some("station:genre:jazz"));
+        let i = intent("включи музыку для сна на эпл мьюзик");
+        assert_eq!(i.ref_str.as_deref(), Some("mood:sleep"));
+    }
+
+    #[test]
     fn lang_detection() {
         assert_eq!(detect_lang("включи музыку", None), Lang::Ru);
         assert_eq!(detect_lang("play music", None), Lang::En);
         assert_eq!(detect_lang("play music", Some("ru")), Lang::Ru);
+    }
+
+    #[test]
+    fn play_facet_path_skipped_when_version_set() {
+        // M8: an explicit version word must survive instead of being
+        // swallowed by the compositional facet path.
+        let i = intent("включи рок нулевых acoustic на эпл мьюзик");
+        assert_eq!(i.facets, None);
+        assert_eq!(i.version.as_deref(), Some("acoustic"));
+        assert_eq!(i.query, "рок нулевых");
+    }
+
+    #[test]
+    fn play_facet_path_residual_overwrite_falls_back_to_query() {
+        // "инди рок нулевых": the slot overwrite lands in residual, so the
+        // facet path is skipped and the phrase stays a plain query.
+        let i = intent("включи инди рок нулевых на эпл мьюзик");
+        assert_eq!(i.facets, None);
+        assert_eq!(i.ref_str, None);
+        assert_eq!(i.query, "инди рок нулевых");
     }
 }

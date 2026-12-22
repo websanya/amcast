@@ -101,6 +101,52 @@
   };
 
   // ---------------------------------------------------------------------------
+  // Storefront language helpers
+  // ---------------------------------------------------------------------------
+
+  /** Fill the 'storefront:v1' cache via sessionInfo(false) once, then reuse it. */
+  async function ensureStorefrontInfo() {
+    let info = cget('storefront:v1');
+    if (!info) {
+      try { await sessionInfo(false); } catch (_) { /* keep defaults */ }
+      info = cget('storefront:v1');
+    }
+    return info || { accountStorefront: null, defaultLanguageTag: null, supportedLanguageTags: [] };
+  }
+
+  /** Language tag for API `l=` params. preferEnglish=true picks an exact
+   *  'en'/'en-*' supported tag (e.g. 'en-GB' on tr); false returns the
+   *  default storefront tag. Null when unknown (qstr then omits l). */
+  function storefrontLang(preferEnglish) {
+    const info = cget('storefront:v1');
+    const tags = (info && Array.isArray(info.supportedLanguageTags)) ? info.supportedLanguageTags : [];
+    const def = (info && info.defaultLanguageTag) || null;
+    if (preferEnglish) {
+      const en = tags.find((t) => /^en(?:$|-)/i.test(String(t || '')));
+      if (en) return en;
+      if (def && /^en(?:$|-)/i.test(String(def))) return def;
+      // M6: no English tag anywhere — en-US keeps metadata English instead
+      // of leaking into an arbitrary storefront language.
+      return 'en-US';
+    }
+    return def;
+  }
+
+  /** Local language tag: the default tag when it is non-English; else a
+   *  supported tag whose 2-letter primary subtag matches the storefront id;
+   *  else null. Prevents picking an unrelated secondary language (e.g.
+   *  Arabic/Spanish) on an English-default storefront. */
+  function localLangTag() {
+    const info = cget('storefront:v1');
+    const def = (info && info.defaultLanguageTag) || null;
+    if (def && !/^en\b/i.test(String(def))) return def;
+    const tags = (info && Array.isArray(info.supportedLanguageTags)) ? info.supportedLanguageTags : [];
+    const sf = storefrontId();
+    const cc = tags.find((t) => String(t || '').slice(0, 2).toLowerCase() === sf);
+    return cc || null;
+  }
+
+  // ---------------------------------------------------------------------------
   // MusicKit / Apple API access
   // ---------------------------------------------------------------------------
   function getMusic() {
@@ -441,7 +487,7 @@
     const key = 'recs_v2';
     const hit = cget(key);
     if (hit) return hit;
-    const j = await apiFetch('/v1/me/recommendations' + qstr({ l: 'en-US', limit: 30 }));
+    const j = await apiFetch('/v1/me/recommendations' + qstr({ l: storefrontLang(true), limit: 30 }));
     const groups = Array.isArray(j && j.data) ? j.data : [];
     const flat = [];
     for (const g of groups) {
@@ -460,7 +506,7 @@
     const key = 'libpls_v1';
     const hit = cget(key);
     if (hit) return hit;
-    const j = await apiFetch('/v1/me/library/playlists' + qstr({ l: 'en-US', limit: 100 }));
+    const j = await apiFetch('/v1/me/library/playlists' + qstr({ l: storefrontLang(true), limit: 100 }));
     const data = Array.isArray(j && j.data) ? j.data : [];
     return cset(key, data, TTL.libPls);
   }
@@ -530,7 +576,7 @@
     const hit = cget(key);
     if (hit) return { ok: true, category: 'radio', items: hit };
     const j = await apiFetch('/v1/catalog/' + storefrontId() + '/stations' +
-      qstr({ 'filter[featured]': 'apple-music-live-radio', l: 'en-US' }));
+      qstr({ 'filter[featured]': 'apple-music-live-radio', l: storefrontLang(true) }));
     const data = Array.isArray(j && j.data) ? j.data : [];
     const items = [];
     for (const it of data) {
@@ -643,30 +689,174 @@
   }
 
   async function browseCharts() {
-    const key = 'charts_v1';
+    // M6: cache key includes the resolved language.
+    const key = 'charts_v1:' + String(storefrontLang(true) || 'any');
     const hit = cget(key);
     if (hit) return { ok: true, category: 'charts', items: hit };
     const j = await apiFetch('/v1/catalog/' + storefrontId() + '/charts' +
-      qstr({ types: 'songs,playlists', with: 'dailyGlobalTopCharts,cityCharts', l: 'en-US', limit: 20 }));
+      qstr({ types: 'songs,playlists', with: 'dailyGlobalTopCharts,cityCharts', l: storefrontLang(true), limit: 20 }));
     const items = flattenChartJson(j);
     cset(key, items, TTL.charts);
     return { ok: true, category: 'charts', items };
   }
 
   async function browseGenres() {
-    const key = 'genres_v1';
+    // M6: cache key includes the resolved language.
+    const key = 'genres_v1:' + String(storefrontLang(true) || 'any');
     const hit = cget(key);
     if (hit) return { ok: true, category: 'genres', items: hit };
-    const j = await apiFetch('/v1/catalog/' + storefrontId() + '/genres' + qstr({ l: 'en-US', limit: 50 }));
+    const j = await apiFetch('/v1/catalog/' + storefrontId() + '/genres' + qstr({ l: storefrontLang(true), limit: 50 }));
     const data = Array.isArray(j && j.data) ? j.data : [];
     const items = data.map((g) => ({ id: String(g.id || ''), name: (g.attributes && g.attributes.name) || null }));
     cset(key, items, TTL.genres);
     return { ok: true, category: 'genres', items };
   }
 
+  // ---------------------------------------------------------------------------
+  // Genre directory (EN + local names by Apple Genre ID)
+  // ---------------------------------------------------------------------------
+
+  /** 'r-n-b' -> 'r&b', 'kids' -> 'children' and friends, after hyphen->space. */
+  const GENRE_ALIASES = {
+    'r n b': 'r&b',
+    'rnb': 'r&b',
+    'r-n-b': 'r&b',
+    'kids': 'children',
+  };
+
+  function normGenre(s) {
+    let n = String(s || '').toLowerCase().trim().replace(/-/g, ' ').replace(/\s+/g, ' ');
+    if (GENRE_ALIASES[n]) n = GENRE_ALIASES[n];
+    return n;
+  }
+
+  /** EN + local genre names merged per Apple Genre ID, cached under
+   *  'genredir:<storefront>' for TTL.genres. Both fetches are best-effort. */
+  async function genreDirectory() {
+    const sf = storefrontId();
+    // M6: resolve language first so the cache key is language-aware.
+    await ensureStorefrontInfo();
+    const enTag = storefrontLang(true);
+    const key = 'genredir:' + sf + ':' + String(enTag || 'any');
+    const hit = cget(key);
+    if (hit) return hit;
+    const locTag = localLangTag();
+    const useLocal = !!(locTag && locTag !== enTag);
+    // P1-5: remember whether the local genre fetch actually succeeded, so an
+    // incomplete directory is never cached.
+    let localOk = false;
+    const enJ = await apiFetch('/v1/catalog/' + sf + '/genres' + qstr({ l: enTag, limit: 100 })).catch(() => null);
+    const enRows = Array.isArray(enJ && enJ.data) ? enJ.data : [];
+    const localById = new Map();
+    if (useLocal) {
+      try {
+        const locJ = await apiFetch('/v1/catalog/' + sf + '/genres' + qstr({ l: locTag, limit: 100 }));
+        const locRows = Array.isArray(locJ && locJ.data) ? locJ.data : [];
+        for (const g of locRows) localById.set(String(g.id), g);
+        localOk = true;
+      } catch (_) { /* best-effort */ }
+    }
+    const items = enRows.map((g) => {
+      const id = String(g.id || '');
+      const loc = localById.get(id);
+      return {
+        id,
+        enName: (g.attributes && g.attributes.name) || null,
+        localName: loc ? ((loc.attributes && loc.attributes.name) || null) : null,
+      };
+    });
+    // M4/P1-5: never cache an empty OR incomplete directory — a transient
+    // EN or local fetch failure must not poison the cache for the whole
+    // TTL (a directory missing localized names would silently degrade
+    // genre matching for the entire TTL).
+    if (items.length && (!useLocal || (localOk && items.every((g) => g.localName)))) cset(key, items, TTL.genres);
+    return items;
+  }
+
+  /** Match a canonical slug ('rock', 'r-n-b', 'kids', 'bossa-nova', ...)
+   *  against directory enName/localName: exact first, then word-boundary
+   *  include. Returns { id, enName, localName } or null. */
+  async function lookupGenre(slug) {
+    const dir = await genreDirectory();
+    const want = normGenre(slug);
+    if (!want) return null;
+    const exact = dir.find((g) => normGenre(g.enName) === want || normGenre(g.localName) === want);
+    if (exact) return exact;
+    // H5: normalize both sides and match on Unicode word boundaries so
+    // 'r-n-b', 'Hip-Hop/Rap', 'Bossa Nova' and Cyrillic names all match.
+    const variants = wordVariants(want);
+    const boundary = dir.find((g) => {
+      const hay = normText(g.enName) + ' ' + normText(g.localName);
+      return variants.some((v) =>
+        new RegExp('(?<![\\p{L}\\p{N}])' + escRe(v) + '(?![\\p{L}\\p{N}])', 'iu').test(hay));
+    });
+    return boundary || null;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Browse: history / playlists / moods
+  // ---------------------------------------------------------------------------
+
+  async function browseHistory() {
+    let j = null;
+    try {
+      j = await apiFetch('/v1/me/recent/played' + qstr({ limit: 10 }));
+    } catch (_) {
+      j = await apiFetch('/v1/me/recent/played/tracks' + qstr({ limit: 10 }));
+    }
+    const rows = Array.isArray(j && j.data) ? j.data : [];
+    const items = rows.filter(Boolean).map((r) => {
+      const t = String(r.type || '').toLowerCase();
+      const sing = PLURAL_TO_SING[t] || t;
+      // M11: library-* rows get canonical library refs so resolveRef can
+      // play them ('library-albums' -> 'library:album:<id>').
+      const libKind = t.startsWith('library-')
+        ? (PLURAL_TO_SING[t.slice('library-'.length)] || t.slice('library-'.length))
+        : null;
+      return {
+        id: String(r.id || ''),
+        type: sing,
+        name: (r.attributes && r.attributes.name) || null,
+        artist: itemArtist(r),
+        ref: libKind ? 'library:' + libKind + ':' + String(r.id || '')
+                     : 'catalog:' + sing + ':' + String(r.id || ''),
+      };
+    });
+    return { ok: true, category: 'history', items };
+  }
+
+  async function browsePlaylists() {
+    const libPls = await libraryPlaylists();
+    const items = libPls.map((pl) => ({
+      id: String(pl.id || ''),
+      name: (pl.attributes && pl.attributes.name) || null,
+      ref: 'library:playlist:' + String(pl.id || ''),
+    }));
+    return { ok: true, category: 'playlists', items };
+  }
+
+  async function browseMoods() {
+    const MOODS = [
+      ['workout', 'Workout'],
+      ['running', 'Running'],
+      ['focus', 'Focus'],
+      ['sleep', 'Sleep'],
+      ['chill', 'Chill'],
+      ['party', 'Party'],
+      ['road-trip', 'Road Trip'],
+      ['relax', 'Relax'],
+      ['kids', 'Kids'],
+    ];
+    return {
+      ok: true,
+      category: 'moods',
+      items: MOODS.map(([slug, name]) => ({ ref: 'mood:' + slug, id: slug, name })),
+    };
+  }
 
   async function browse(category) {
     try {
+      await ensureStorefrontInfo();
       const cat = String(category || '').toLowerCase();
       switch (cat) {
         case 'mixes': return await browseMixes();
@@ -675,6 +865,9 @@
         case 'replay': return await browseReplay();
         case 'charts': return await browseCharts();
         case 'genres': return await browseGenres();
+        case 'history': return await browseHistory();
+        case 'playlists': return await browsePlaylists();
+        case 'moods': return await browseMoods();
         default: return { ok: false, error: 'unknown_category: ' + cat };
       }
     } catch (e) {
@@ -692,10 +885,12 @@
     sleep: 'sleep',
     party: 'party',
     'road-trip': 'road trip',
+    running: 'running',
     relax: 'relax',
     kids: 'kids',
     sad: 'sad',
     happy: 'happy',
+    chill: 'chill',
   };
 
   /** Resolve a free-text id/query to a concrete Apple id (numeric or prefixed). */
@@ -707,7 +902,7 @@
     const type = plural(kind);
     try {
       const j = await apiFetch('/v1/catalog/' + storefrontId() + '/search' +
-        qstr({ term: s, types: type, l: 'en-US', limit: 1 }));
+        qstr({ term: s, types: type, l: storefrontLang(true), limit: 1 }));
       const rows = (j && j.results && j.results[type] && j.results[type].data) || [];
       return rows.length ? String(rows[0].id) : null;
     } catch (_) {
@@ -752,7 +947,7 @@
    *  playlist. API errors propagate to the caller. */
   async function genreStationPlan(g) {
     const j = await apiFetch('/v1/catalog/' + storefrontId() + '/search' +
-      qstr({ term: g, types: 'stations,playlists', l: 'en-US', limit: 10 }));
+      qstr({ term: g, types: 'stations,playlists', l: storefrontLang(true), limit: 10 }));
     const results = (j && j.results) || {};
     const stations = (results.stations && results.stations.data) || [];
     const playlists = (results.playlists && results.playlists.data) || [];
@@ -760,7 +955,9 @@
     const label = (name) => 'station:genre:' + g + ' — ' + (name || g);
 
     if (stations.length) {
-      const norm = (s) => String(s).toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+      // H5: shared normalization so 'R&B'/'Hip-Hop' style station names
+      // match genre slugs reliably.
+      const norm = normText;
       const nameOf = (x) => String(
         (x && x.attributes && (x.attributes.name || x.attributes.stationName)) || '');
       const want = norm(g);
@@ -835,7 +1032,7 @@
             } catch (_) { /* fallback below */ }
             try {
               const j2 = await apiFetch('/v1/catalog/' + storefrontId() + '/artists/' +
-                encodeURIComponent(id) + '/view/top-songs' + qstr({ l: 'en-US' }));
+                encodeURIComponent(id) + '/view/top-songs' + qstr({ l: storefrontLang(true) }));
               const ids = (Array.isArray(j2 && j2.data) ? j2.data : [])
                 .map((x) => String(x.id)).filter(Boolean);
               if (ids.length) {
@@ -956,7 +1153,7 @@
             gid = hit.id;
           }
           const j = await apiFetch('/v1/catalog/' + storefrontId() + '/charts' +
-            qstr({ types: 'songs,playlists', with: 'dailyGlobalTopCharts', genre: gid, l: 'en-US', limit: 20 }));
+            qstr({ types: 'songs,playlists', with: 'dailyGlobalTopCharts', genre: gid, l: storefrontLang(true), limit: 20 }));
           const flat = flattenChartJson(j);
           const pl = flat.find((x) => x.type === 'playlists');
           if (pl) return { payload: { playlists: [pl.id] }, label: 'chart:genre:' + arg };
@@ -1057,7 +1254,7 @@
         const q = MOOD_QUERIES[rest.toLowerCase()];
         if (!q) return null;
         const j = await apiFetch('/v1/catalog/' + storefrontId() + '/search' +
-          qstr({ term: q, types: 'playlists,stations', l: 'en-US', limit: 10 }));
+          qstr({ term: q, types: 'playlists,stations', l: storefrontLang(true), limit: 10 }));
         const pls = (j && j.results && j.results.playlists && j.results.playlists.data) || [];
         const stns = (j && j.results && j.results.stations && j.results.stations.data) || [];
         const editorial = pls.find((x) => x.attributes && x.attributes.playlistType === 'editorial');
@@ -1096,7 +1293,7 @@
     const limit = 50;
     while (out.length < maxTotal) {
       const j = await apiFetch('/v1/me/library/playlists/' + encodeURIComponent(plId) + '/tracks' +
-        qstr({ l: 'en-US', limit, offset }));
+        qstr({ l: storefrontLang(true), limit, offset }));
       const rows = Array.isArray(j && j.data) ? j.data : [];
       if (!rows.length) break;
       for (const r of rows) {
@@ -1200,7 +1397,7 @@
   /** Library-only search via /v1/me/library/search (needs a Music-User-Token). */
   async function resolveLibraryQuery(term, lim) {
     const j = await apiFetch('/v1/me/library/search' +
-      qstr({ term, types: 'library-songs,library-albums,library-playlists,library-artists', l: 'en-US', limit: lim }));
+      qstr({ term, types: 'library-songs,library-albums,library-playlists,library-artists', l: storefrontLang(true), limit: lim }));
     const results = (j && j.results) || {};
 
     const pick = (type) => {
@@ -1234,7 +1431,7 @@
       let songIds = [];
       try {
         const j2 = await apiFetch('/v1/me/library/artists/' + encodeURIComponent(id) + '/songs' +
-          qstr({ l: 'en-US', limit: 50 }));
+          qstr({ l: storefrontLang(true), limit: 50 }));
         songIds = (Array.isArray(j2 && j2.data) ? j2.data : [])
           .map((x) => trackCatalogId(x) || String((x && x.id) || ''))
           .filter(Boolean);
@@ -1242,7 +1439,7 @@
       if (!songIds.length) {
         try {
           const j3 = await apiFetch('/v1/me/library/artists/' + encodeURIComponent(id) + '/albums' +
-            qstr({ l: 'en-US', limit: 10 }));
+            qstr({ l: storefrontLang(true), limit: 10 }));
           const albums = (Array.isArray(j3 && j3.data) ? j3.data : []).map((x) => String((x && x.id) || '')).filter(Boolean);
           if (albums.length) return { payload: { albums }, label: 'search: ' + name };
         } catch (_) { /* give up */ }
@@ -1253,24 +1450,356 @@
     return null;
   }
 
+  // ---------------------------------------------------------------------------
+  // 2-wave ranked facet query resolution
+  // ---------------------------------------------------------------------------
+
+  const ERA_ALIASES = {
+    '2000s': ['2000s', '00s', '2000'],
+    '2010s': ['2010s', '10s', '2010'],
+    '2020s': ['2020s', '20s', '2020'],
+    '90s': ['90s', '1990s'],
+    '80s': ['80s', '1980s'],
+    '70s': ['70s', '1970s'],
+    '60s': ['60s', '1960s'],
+    '50s': ['50s', '1950s'],
+  };
+
+  /** Normalize for matching: lowercase, [-_/&]+ -> space, collapse spaces. */
+  function normText(s) {
+    return String(s || '')
+      .toLowerCase()
+      .replace(/[-_/&]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  function escRe(s) {
+    return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  }
+
+  /** H5: 'r-n-b' -> ['r n b','r&b','rnb'], 'kids' -> ['kids','children'],
+   *  'hip-hop' -> ['hip hop','hip-hop'] — every variant normalized. */
+  function wordVariants(word) {
+    const flat = normText(word);
+    const out = new Set();
+    const add = (v) => { const n = normText(v); if (n) out.add(n); };
+    add(flat);
+    if (flat === 'r n b' || flat === 'rnb' || flat === 'r b') {
+      add('r n b'); add('r&b'); add('rnb');
+    }
+    if (flat === 'hip hop') {
+      add('hip hop'); add('hip-hop');
+    }
+    if (flat === 'kids' || flat === 'children') {
+      add('kids'); add('children');
+    }
+    return [...out];
+  }
+
+  /** H5: Unicode-aware word-boundary match on normalized text. */
+  function wordHit(text, word) {
+    const hay = normText(text);
+    if (!hay) return false;
+    return wordVariants(word).some((v) =>
+      new RegExp('(?<![\\p{L}\\p{N}])' + escRe(v) + '(?![\\p{L}\\p{N}])', 'iu').test(hay));
+  }
+
+  function candidateMatchText(it) {
+    const a = (it && it.attributes) || {};
+    const en = a.editorialNotes || {};
+    const genreNames = (((it.relationships && it.relationships.genres && it.relationships.genres.data) || [])
+      .map((g) => (g.attributes && g.attributes.name) || ''))
+      .filter(Boolean);
+    // M12: attributes.genreNames is another genre source Apple attaches.
+    return [a.name, en.short, en.standard, a.curatorName,
+            Array.isArray(a.genreNames) ? a.genreNames.join(' ') : '']
+      .concat(genreNames)
+      .map((x) => String(x || '')).join(' ').toLowerCase();
+  }
+
+  function scoreFacetCandidate(it, facets, kind) {
+    const text = candidateMatchText(it);
+    const a = (it && it.attributes) || {};
+    const requested = [];
+    if (facets.genre) requested.push(facets.genre);
+    if (facets.era) {
+      const e = String(facets.era).toLowerCase();
+      requested.push(ERA_ALIASES[e] || [e]);
+    }
+    if (facets.mood) requested.push(facets.mood);
+    if (facets.region) requested.push(facets.region);
+
+    let matchedFacets = 0;
+    for (const val of requested) {
+      const words = Array.isArray(val) ? val : [val];
+      if (words.some((w) => wordHit(text, String(w)))) matchedFacets += 1;
+    }
+
+    let score = matchedFacets * 30;
+    const curatorName = String(a.curatorName || '');
+    const isEditorial = a.playlistType === 'editorial' || /apple music/i.test(curatorName);
+    if (it.type === 'playlists' && isEditorial) score += 40;
+
+    const stationRequested = !!(facets && facets.stationRequested);
+    if (it.type === 'stations' && stationRequested) score += 25 + (isLiveItem(it) ? 0 : 10);
+    if (it.type === 'playlists' && !stationRequested && (!kind || kind === 'playlist')) score += 25;
+
+    if ((it.type === 'songs' || it.type === 'albums') && requested.length >= 2 && matchedFacets < 2) {
+      score -= 50; // partial-facet penalty: one-hit songs must not win
+    }
+
+    return { score, matchedFacets, requestedFacets: requested.length, isEditorial };
+  }
+
+  /** H2: rank candidates by matchedFacets (DESC) first; ties broken by
+   *  container preference (stationRequested: stations > playlists > others;
+   *  else when !kind || kind === 'playlist': playlists > stations > albums >
+   *  songs), then isEditorial (DESC), then score (DESC). */
+  function rankFacetCandidates(list, facets, kind) {
+    const stationRequested = !!(facets && facets.stationRequested);
+    const rank = (it) => {
+      const t = String((it && it.type) || '').toLowerCase();
+      if (stationRequested) {
+        if (t === 'stations') return 0;
+        if (t === 'playlists') return 1;
+        return 2;
+      }
+      if (!kind || kind === 'playlist') {
+        if (t === 'playlists') return 0;
+        if (t === 'stations') return 1;
+        if (t === 'albums') return 2;
+        if (t === 'songs') return 3;
+        return 4;
+      }
+      return 0;
+    };
+    return list.slice().sort((a, b) =>
+      (b.matchedFacets - a.matchedFacets) ||
+      (rank(a.item) - rank(b.item)) ||
+      ((b.isEditorial ? 1 : 0) - (a.isEditorial ? 1 : 0)) ||
+      (b.score - a.score));
+  }
+
+  /** H2/M7: shared acceptance check — the FIRST accepted candidate wins,
+   *  not just the top-scoring one. */
+  function facetAccepted(c) {
+    if (c.requestedFacets >= 2) {
+      return c.matchedFacets >= c.requestedFacets;
+    }
+    if (c.requestedFacets === 1) return c.matchedFacets >= 1;
+    return c.score > 0;
+  }
+
+  /** setQueue plan for a scored candidate (library check for playlists). */
+  async function facetCandidatePlan(it) {
+    const id = String(it.id || '');
+    const name = (it.attributes && it.attributes.name) || id;
+    if (it.type === 'playlists') {
+      // M10: a library API error must never kill a playable catalog winner.
+      const libPls = await libraryPlaylists().catch(() => []);
+      const gid = String((it.attributes && it.attributes.playParams && it.attributes.playParams.globalId) || id);
+      const lib = libPls.find((pl) =>
+        String(pl.id) === id ||
+        String((pl.attributes && pl.attributes.playParams && pl.attributes.playParams.globalId) || '') === gid ||
+        String((pl.attributes && pl.attributes.name) || '').toLowerCase() === name.toLowerCase());
+      if (lib) return { libraryPlaylist: lib, label: name };
+      return { payload: { playlists: [id] }, label: name };
+    }
+    if (it.type === 'stations') return { payload: { stations: [id] }, label: name };
+    if (it.type === 'songs') return { payload: { songs: [id] }, autoplay: true, label: name };
+    if (it.type === 'albums') return { payload: { albums: [id] }, label: name };
+    return null;
+  }
+
+  async function resolveFacetQuery(p) {
+    const kind = p.kind ? String(p.kind).toLowerCase() : null;
+    const facets = (p.facets && typeof p.facets === 'object') ? p.facets : null;
+    // P1-1: container-only facet requests (playlist / radio) must never
+    // settle on a lone song or album: every wave and the plain-search
+    // fallback are restricted to the requested container type.
+    const kindNorm = kind === 'radio' ? 'station' : kind;
+    const stationIntent = kindNorm === 'station' ||
+      (!kind && !!(facets && facets.stationRequested));
+    const containerOnly = kindNorm === 'playlist' || stationIntent;
+    const containerTypes = kindNorm === 'playlist' ? 'playlists' : 'stations';
+    const terms = (Array.isArray(p.queries) && p.queries.length > 0)
+      ? p.queries.map((t) => String(t || '').trim()).filter(Boolean).slice(0, 5)
+      : [String(p.query || '').trim()].filter(Boolean);
+    if (!terms.length) return null;
+
+    // Wave 1: up to 5 terms in parallel, dedupe by (row type, id), score vs
+    // facets. Track rejections: if EVERY request rejected, rethrow the first
+    // error instead of silently reporting no_results (H4).
+    const lang = storefrontLang(true);
+    const settled = await Promise.all(terms.map((term) =>
+      apiFetch('/v1/catalog/' + storefrontId() + '/search' +
+        qstr({ term, types: containerOnly ? containerTypes : 'playlists,stations,songs,albums', with: 'topResults', limit: 10, l: lang }))
+        .then((j) => ({ ok: true, j }))
+        .catch((e) => ({ ok: false, e }))));
+    const failures = settled.filter((s) => !s.ok);
+    if (failures.length === settled.length) throw failures[0].e;
+    const responses = settled.filter((s) => s.ok).map((s) => s.j);
+
+    const seen = new Set();
+    const candidates = [];
+    for (const j of responses) {
+      const results = (j && j.results) || {};
+      for (const [type, group] of Object.entries(results)) {
+        const rows = Array.isArray(group && group.data) ? group.data : [];
+        for (const r of rows) {
+          if (!r) continue;
+          // P1-1: container-only requests keep only the requested container
+          // type — lone songs/albums (and topResults stragglers) are dropped.
+          const rowType = String(r.type || type).toLowerCase();
+          if (containerOnly && rowType !== containerTypes) continue;
+          // Dedupe by the row's OWN type so topResults rows do not duplicate
+          // the same playlist/album already listed under its typed group.
+          const key = rowType + ':' + String(r.id || '');
+          if (seen.has(key)) continue;
+          seen.add(key);
+          candidates.push(r);
+        }
+      }
+    }
+
+    // H2: rank by matchedFacets first (ties: container preference, then
+    // editorial, then score) and take the FIRST accepted candidate, not just
+    // the top-scoring one.
+    const scored = rankFacetCandidates(
+      candidates.map((it) => Object.assign({ item: it }, scoreFacetCandidate(it, facets || {}, kind))),
+      facets, kind);
+    const original = normText(terms[terms.length - 1]);
+    const exact = candidates.find((it) => normText(it.attributes && it.attributes.name) === original);
+    if (exact) {
+      const plan = await facetCandidatePlan(exact);
+      if (plan) return plan;
+    }
+    for (const c of scored) {
+      if (!facetAccepted(c)) continue;
+      const plan = await facetCandidatePlan(c.item);
+      if (plan) return plan;
+    }
+
+    // Wave 2: localized genre search + genre charts, then a genre station.
+    if (facets && facets.genre) {
+      const gl = await lookupGenre(facets.genre);
+      const locTag = localLangTag();
+      if (gl && gl.localName && locTag && normGenre(gl.localName) !== normGenre(facets.genre)) {
+        // M7: region belongs in the localized term too.
+        const term2 = [facets.region, gl.localName, facets.era, facets.mood].filter(Boolean).join(' ');
+        try {
+          const j2 = await apiFetch('/v1/catalog/' + storefrontId() + '/search' +
+            qstr({ term: term2, l: locTag, types: containerOnly ? containerTypes : 'playlists,stations,songs', limit: 10 }));
+          const results2 = (j2 && j2.results) || {};
+          const rows2 = [];
+          for (const [type2, group] of Object.entries(results2)) {
+            const arr = Array.isArray(group && group.data) ? group.data : [];
+            for (const r of arr) {
+              // P1-1: container-only filter for the localized wave too.
+              if (containerOnly && String((r && r.type) || type2).toLowerCase() !== containerTypes) continue;
+              rows2.push(r);
+            }
+          }
+          const scored2 = rows2
+            .map((it) => {
+              const s = scoreFacetCandidate(it, facets, kind);
+              // P1-3: the localized genre name is an ALTERNATIVE spelling of
+              // the same genre slot, never a second match — count it only
+              // when the EN genre form did not already hit, so one slot is
+              // counted once.
+              const text = candidateMatchText(it);
+              const enHit = !!facets.genre && wordHit(text, facets.genre);
+              if (!enHit && wordHit(text, gl.localName)) {
+                s.matchedFacets += 1;
+                s.score += 30;
+              }
+              return Object.assign({ item: it }, s);
+            });
+          // M7: same ranking + acceptance as Wave 1.
+          const sorted2 = rankFacetCandidates(scored2, facets, kind);
+          for (const c of sorted2) {
+            if (!facetAccepted(c)) continue;
+            const plan = await facetCandidatePlan(c.item);
+            if (plan) return plan;
+          }
+        } catch (_) { /* best-effort */ }
+      }
+
+      const genreOnly = !facets.region && !facets.era && !facets.mood;
+      if (gl && gl.id && genreOnly && !stationIntent) {
+        try {
+          // P1-1: container-only requests ask the charts for containers
+          // only — a playlist/radio facet never falls back to lone songs.
+          const j3 = await apiFetch('/v1/catalog/' + storefrontId() + '/charts' +
+            qstr({ types: containerOnly ? 'playlists' : 'playlists,songs', genre: gl.id, l: storefrontLang(true), limit: 15 }));
+          const flat = flattenChartJson(j3);
+          const pl = flat.find((x) => x.type === 'playlists');
+          if (pl) {
+            return { payload: { playlists: [pl.id] }, label: 'genre: ' + facets.genre + ' — ' + (pl.name || gl.id) };
+          }
+          if (!containerOnly) {
+            const songIds = flat.filter((x) => x.type === 'songs').map((x) => x.id).filter(Boolean);
+            if (songIds.length) {
+              return { payload: { songs: songIds }, autoplay: true, label: 'genre: ' + facets.genre };
+            }
+          }
+        } catch (_) { /* best-effort */ }
+      }
+
+      // Final safe fallback: a genre station — never an unrelated Top 100.
+      const station = genreOnly && kindNorm !== 'playlist' ? await genreStationPlan(facets.genre) : null;
+      if (station && (!stationIntent || (station.payload && station.payload.stations))) return station;
+    }
+
+    // H4: last resort — a plain search on the original query text (last
+    // element of p.queries, else p.query) so the original query is never
+    // dropped entirely.
+    // P1-1/P1-2: the fallback term is the LAST element of p.queries — the
+    // original string, guaranteed last by build_queries — so region/era are
+    // never lost; container-only requests pass their resolved kind so the
+    // plain search stays on the requested container type.
+    const fallbackTerm = (Array.isArray(p.queries) && p.queries.length)
+      ? String(p.queries[p.queries.length - 1] || '').trim()
+      : String(p.query || '').trim();
+    const fallbackKind = containerOnly
+      ? (kindNorm === 'playlist' ? 'playlist' : 'station')
+      : kind;
+    if (fallbackTerm && !facets) {
+      try {
+        const plan = await resolveQuery({ query: fallbackTerm, kind: fallbackKind });
+        if (plan) return plan;
+      } catch (_) { /* ignore */ }
+    }
+    return null;
+  }
+
   async function resolveQuery(p) {
     const term = String(p.query || '').trim();
     const kind = p.kind ? String(p.kind).toLowerCase() : null;
+    // P1-1: 'radio' is not a catalog resource type — map it to 'station'
+    // so the container-only fallback keeps the correct type.
+    const kindResolved = kind === 'radio' ? 'station' : kind;
     const lim = Math.min(Math.max(Number(p.limit) || 10, 1), 25);
 
     if (kind === 'library') {
       return await resolveLibraryQuery(term, lim);
     }
 
+    // Multi-query / faceted requests go through the 2-wave ranked resolver.
+    if ((Array.isArray(p.queries) && p.queries.length > 0) || (p.facets && typeof p.facets === 'object')) {
+      return await resolveFacetQuery(p);
+    }
+
     // Version hints (live / acoustic / remix / instrumental) steer both the
     // query term and candidate scoring below.
     const version = p.version ? String(p.version).toLowerCase().trim() : null;
     const vwords = version ? version.split(/[^a-z0-9]+/).filter((w) => w.length > 2) : [];
-    const types = kind ? plural(kind) : 'songs,albums,playlists,artists,stations';
+    const types = kindResolved ? plural(kindResolved) : 'songs,albums,playlists,artists,stations';
     const searchTerm = vwords.length ? (term + ' ' + version) : term;
 
     const j = await apiFetch('/v1/catalog/' + storefrontId() + '/search' +
-      qstr({ term: searchTerm, types, l: 'en-US', limit: lim }));
+      qstr({ term: searchTerm, types, l: storefrontLang(true), limit: lim }));
     const results = (j && j.results) || {};
 
     const escRe = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -1292,8 +1821,8 @@
 
     let row = null;
     let rowType = null;
-    if (kind) {
-      const t = plural(kind);
+    if (kindResolved) {
+      const t = plural(kindResolved);
       row = pick(t);
       rowType = t;
     } else {
@@ -1405,9 +1934,11 @@
       const mk = getMk();
       if (!mk) return { ok: false, error: 'musickit_not_ready' };
       const p = params || {};
-      // M1: generation guard for background top-ups (see topUpLibraryPlaylist).
+      // M3: bump the generation counter FIRST — before any await — so a
+      // stale background top-up can never append to this call's queue.
       _playGen += 1;
       const myGen = _playGen;
+      await ensureStorefrontInfo();
 
       // resumeOrFav without a query: resume, else Favourite Songs.
       if (p.resumeOrFav && !p.query && !p.ref) {
@@ -1425,9 +1956,11 @@
       if (p.ref) {
         plan = await resolveRef(String(p.ref));
         if (!plan) return { ok: false, error: 'ref_not_found', ref: p.ref };
-      } else if (p.query) {
+      } else if (p.query || (Array.isArray(p.queries) && p.queries.length > 0) || (p.facets && typeof p.facets === 'object')) {
         plan = await resolveQuery(p);
-        if (!plan) return { ok: false, error: 'no_results', query: p.query };
+        if (!plan) {
+          return { ok: false, error: 'no_results', query: p.query || (Array.isArray(p.queries) ? p.queries[0] : null) };
+        }
       } else {
         return { ok: false, error: 'usage: play({ ref } | { query, kind?, shuffle?, version?, resumeOrFav? })' };
       }
@@ -1625,6 +2158,7 @@
       const mk = getMk();
       if (!mk) return { ok: false, error: 'musickit_not_ready' };
       const p = params || {};
+      await ensureStorefrontInfo();
       const position = String(p.position || 'later').toLowerCase() === 'next' ? 'next' : 'later';
       const fn = position === 'next' ? mk.playNext : mk.playLater;
       if (typeof fn !== 'function') return { ok: false, error: 'queue_add_unsupported' };
@@ -1644,7 +2178,7 @@
         }
       } else if (p.query) {
         const j = await apiFetch('/v1/catalog/' + storefrontId() + '/search' +
-          qstr({ term: String(p.query), types: 'songs', l: 'en-US', limit: 5 }));
+          qstr({ term: String(p.query), types: 'songs', l: storefrontLang(true), limit: 5 }));
         const rows = (j && j.results && j.results.songs && j.results.songs.data) || [];
         if (!rows.length) return { ok: false, error: 'no_results', query: p.query };
         ids = rows.map((x) => String(x.id));
@@ -1784,9 +2318,10 @@
       const term = String(query || '').trim();
       if (!term) return { ok: false, error: 'query_required' };
       const lim = Math.min(Math.max(Number(limit) || 5, 1), 25);
+      await ensureStorefrontInfo();
 
       const j = await apiFetch('/v1/catalog/' + storefrontId() + '/search' +
-        qstr({ term, types: String(types || 'songs,albums,playlists,artists,stations'), l: 'en-US', limit: lim }));
+        qstr({ term, types: String(types || 'songs,albums,playlists,artists,stations'), l: storefrontLang(true), limit: lim }));
       const results = (j && j.results) || {};
 
       const out = [];

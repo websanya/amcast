@@ -5,6 +5,7 @@
 mod audio;
 mod cdp;
 mod config;
+mod facet;
 mod http;
 mod mcp;
 mod musickit;
@@ -32,6 +33,21 @@ async fn main() -> anyhow::Result<()> {
 
     let config = Config::parse();
     config.validate()?;
+
+    // Optional lexicon overrides (--lexicon-dir / TONEARM_LEXICON_DIR).
+    if let Some(dir) = config.lexicon_dir.as_deref() {
+        match facet::load_lexicon_overrides(dir) {
+            Ok(count) if count > 0 => {
+                tracing::info!(count, dir = %dir.display(), "loaded lexicon overrides");
+            }
+            Ok(_) => {
+                tracing::debug!(dir = %dir.display(), "lexicon override dir is empty");
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, dir = %dir.display(), "lexicon overrides not loaded");
+            }
+        }
+    }
 
     // The Chrome profile holds the Apple ID session; keep it owner-only.
     std::fs::create_dir_all(&config.chrome_profile)?;

@@ -258,7 +258,9 @@ impl CdpClient {
 /// The `Runtime.evaluate` probe confirming the page runtime was injected from
 /// the exact `js/musickit_runtime.js` this binary was built with.
 fn ensure_runtime_hash_probe(hash: &str) -> String {
-    format!("typeof window.__tonearm === 'object' && window.__tonearm && window.__tonearm.__hash === '{hash}'")
+    format!(
+        "typeof window.__tonearm === 'object' && window.__tonearm && window.__tonearm.__hash === '{hash}'"
+    )
 }
 
 fn find_page_ws(targets: &[Value], url: &str) -> Option<String> {

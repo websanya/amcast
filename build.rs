@@ -27,5 +27,8 @@ fn main() {
             return;
         }
     };
-    println!("cargo:rustc-env=TONEARM_RUNTIME_HASH={:016x}", fnv1a_64(&bytes));
+    println!(
+        "cargo:rustc-env=TONEARM_RUNTIME_HASH={:016x}",
+        fnv1a_64(&bytes)
+    );
 }

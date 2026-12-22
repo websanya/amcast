@@ -45,6 +45,10 @@ pub struct Config {
     #[arg(long, env = "TONEARM_CHROME_BIN")]
     pub chrome_bin: Option<String>,
 
+    /// Optional directory with lexicon override JSON files (merged ahead of the built-ins).
+    #[arg(long, env = "TONEARM_LEXICON_DIR")]
+    pub lexicon_dir: Option<PathBuf>,
+
     /// PulseAudio / PipeWire null-sink name.
     #[arg(long, env = "TONEARM_PULSE_SINK", default_value = "apple_music")]
     pub pulse_sink: String,
