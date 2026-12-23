@@ -1,7 +1,8 @@
 //! Compositional facet extraction for voice play queries.
 //!
-//! Two JSON lexicons (`lexicon/ru.json`, `lexicon/en.json`) describe genre /
-//! era / mood / region vocabularies with exact forms plus closed
+//! Three JSON lexicons (`lexicon/ru.json`, `lexicon/en.json`, `lexicon/pt.json`)
+//! describe genre / era / mood / region vocabularies with exact forms plus
+//! closed
 //! inflection-suffix sets, so short stems like "рок" never match "рокот" and
 //! "поп" never matches "популярный". [`parse_facets`] runs a greedy
 //! longest-phrase matcher over normalized text and returns the populated
@@ -57,6 +58,7 @@ pub struct Lexicon {
 
 const RU_LEXICON: &str = include_str!("../lexicon/ru.json");
 const EN_LEXICON: &str = include_str!("../lexicon/en.json");
+const PT_LEXICON: &str = include_str!("../lexicon/pt.json");
 
 const KINDS: [&str; 4] = ["genre", "era", "mood", "region"];
 
@@ -72,7 +74,7 @@ fn parse_lexicons(sources: &[&str]) -> Vec<Lexicon> {
 
 /// Built-in lexicons, parsed once on first use.
 static BUILTIN_LEXICONS: LazyLock<Vec<Lexicon>> =
-    LazyLock::new(|| parse_lexicons(&[RU_LEXICON, EN_LEXICON]));
+    LazyLock::new(|| parse_lexicons(&[RU_LEXICON, EN_LEXICON, PT_LEXICON]));
 
 /// User-supplied override lexicons, merged ahead of the built-ins.
 static OVERRIDES: RwLock<Vec<Lexicon>> = RwLock::new(Vec::new());
@@ -232,28 +234,64 @@ fn matched_slot_count(facets: &PlayFacets) -> usize {
 
 // ------------------------------------------------------------ parse facets
 
-/// Tokenizes `normalized` (lowercase, ё->е, punctuation already stripped),
+/// Folds a single char for lexicon matching: keeps the ё->е fold and folds
+/// Portuguese diacritics to plain letters (á à â ã ä -> a, é ê -> e,
+/// í ï -> i, ó ô ö -> o, ú ü -> u, ç -> c), so `lexicon/pt.json` can ship
+/// plain-ASCII forms and accented voice text ("forró", "eletrônica",
+/// "estação") still matches. Cyrillic passes through untouched.
+fn fold_lex_char(c: char) -> char {
+    match c {
+        'ё' => 'е',
+        'á' | 'à' | 'â' | 'ã' | 'ä' => 'a',
+        'é' | 'ê' | 'è' | 'ë' => 'e',
+        'í' | 'ï' | 'ì' | 'î' => 'i',
+        'ó' | 'ô' | 'ö' | 'õ' | 'ò' => 'o',
+        'ú' | 'ü' | 'ù' | 'û' => 'u',
+        'ñ' => 'n',
+        'ç' => 'c',
+        other => other,
+    }
+}
+
+/// Lowercases and folds a string (ё->е plus PT diacritics) so query tokens
+/// and lexicon fields compare identically.
+fn fold_lex_str(s: &str) -> String {
+    s.to_lowercase().chars().map(fold_lex_char).collect()
+}
+
+/// Tokenizes `normalized` (lowercase, ё->е and PT diacritics folded,
+/// punctuation already stripped),
 /// then greedily matches multi-word exact phrases (2..=4 tokens, longest
 /// first), followed by single-token exact / closed-suffix stem matches.
 /// Stop words and music filler are skipped; station words set
 /// [`PlayFacets::station_requested`]. Everything else lands in `residual`.
 pub fn parse_facets(normalized: &str) -> ParsedFacets {
-    let text = normalized.to_lowercase();
-    let text: String = text
-        .chars()
-        .map(|c| if c == 'ё' { 'е' } else { c })
-        .collect();
+    let text = fold_lex_str(normalized);
     let tokens: Vec<&str> = text.split_whitespace().collect();
 
     let mut lexicons = active_lexicons();
-    // Normalize phrase forms at load time (lowercase, ё->е) so built-in and
-    // override lexicons match tokens identically even when an override ships
-    // mixed case or ё.
+    // Normalize every lexicon field at load time (lowercase, ё->е and PT
+    // diacritics folded) so built-in and override lexicons match tokens
+    // identically even when an override ships mixed case, ё or accents.
     for lex in &mut lexicons {
+        for w in &mut lex.stop_words {
+            *w = fold_lex_str(w);
+        }
+        for w in &mut lex.station_words {
+            *w = fold_lex_str(w);
+        }
         for entry in &mut lex.entries {
+            for s in &mut entry.exact {
+                *s = fold_lex_str(s);
+            }
             for phrase in &mut entry.phrases {
-                let norm = phrase.to_lowercase().replace('ё', "е");
-                *phrase = norm;
+                *phrase = fold_lex_str(phrase);
+            }
+            for stem in &mut entry.stems {
+                stem.stem = fold_lex_str(&stem.stem);
+                for suf in &mut stem.suffixes {
+                    *suf = fold_lex_str(suf);
+                }
             }
         }
     }
@@ -649,13 +687,13 @@ mod tests {
 
     #[test]
     fn builtin_lexicons_parse_cleanly() {
-        for (name, src) in [("ru", RU_LEXICON), ("en", EN_LEXICON)] {
+        for (name, src) in [("ru", RU_LEXICON), ("en", EN_LEXICON), ("pt", PT_LEXICON)] {
             let lex = serde_json::from_str::<Lexicon>(src)
                 .unwrap_or_else(|e| panic!("built-in {name} lexicon failed to parse: {e}"));
             validate_lexicon(&lex)
                 .unwrap_or_else(|e| panic!("built-in {name} lexicon failed validation: {e}"));
         }
-        assert_eq!(BUILTIN_LEXICONS.len(), 2);
+        assert_eq!(BUILTIN_LEXICONS.len(), 3);
     }
 
     #[test]
@@ -713,5 +751,127 @@ mod tests {
         assert!(!pf.station_requested);
         let wire = serde_json::to_value(&pf).expect("serialize facets");
         assert_eq!(wire["stationRequested"], serde_json::json!(false));
+    }
+
+    // ---------------------------------------------------------- pt-BR lexicon
+
+    #[test]
+    fn pt_brazilian_rock_2000s() {
+        // "rock brasileiro anos 2000" / "rock brasileiro anos zero":
+        // genre + region + era all land, residual stays empty.
+        let pf = parse_facets("rock brasileiro anos 2000");
+        assert_eq!(pf.facets.genre.as_deref(), Some("rock"));
+        assert_eq!(pf.facets.region.as_deref(), Some("brazilian"));
+        assert_eq!(pf.facets.era.as_deref(), Some("2000s"));
+        assert!(pf.residual.is_empty(), "residual: {:?}", pf.residual);
+        assert_eq!(pf.matched_count, 3);
+        let pf = parse_facets("rock brasileiro anos zero");
+        assert_eq!(pf.facets.genre.as_deref(), Some("rock"));
+        assert_eq!(pf.facets.region.as_deref(), Some("brazilian"));
+        assert_eq!(pf.facets.era.as_deref(), Some("2000s"));
+        assert!(pf.residual.is_empty(), "residual: {:?}", pf.residual);
+        // Region set -> general builder leads with "brazilian 2000s rock".
+        let queries = build_queries(&pf.facets, "rock brasileiro anos zero");
+        assert_eq!(queries[0], "brazilian 2000s rock");
+        assert!(queries.contains(&"rock hits 2000".to_string()));
+    }
+
+    #[test]
+    fn pt_jazz_for_sleep() {
+        // "para dormir" / "pra dormir" phrases -> mood sleep.
+        let pf = parse_facets("jazz para dormir");
+        assert_eq!(pf.facets.genre.as_deref(), Some("jazz"));
+        assert_eq!(pf.facets.mood.as_deref(), Some("sleep"));
+        assert!(pf.residual.is_empty(), "residual: {:?}", pf.residual);
+        let pf = parse_facets("jazz pra dormir");
+        assert_eq!(pf.facets.genre.as_deref(), Some("jazz"));
+        assert_eq!(pf.facets.mood.as_deref(), Some("sleep"));
+        assert!(pf.residual.is_empty(), "residual: {:?}", pf.residual);
+        let queries = build_queries(&pf.facets, "jazz para dormir");
+        assert_eq!(queries[0], "jazz sleep");
+    }
+
+    #[test]
+    fn pt_station_word() {
+        let pf = parse_facets("radio rock anos 2000");
+        assert!(pf.facets.station_requested);
+        assert_eq!(pf.facets.genre.as_deref(), Some("rock"));
+        assert_eq!(pf.facets.era.as_deref(), Some("2000s"));
+        assert!(pf.residual.is_empty(), "residual: {:?}", pf.residual);
+        // Accented station word "estação" folds to the plain "estacao".
+        let pf = parse_facets("estação rock brasileiro");
+        assert!(pf.facets.station_requested);
+        assert_eq!(pf.facets.genre.as_deref(), Some("rock"));
+        assert_eq!(pf.facets.region.as_deref(), Some("brazilian"));
+        assert!(pf.residual.is_empty(), "residual: {:?}", pf.residual);
+    }
+
+    #[test]
+    fn pt_residual_guard() {
+        // Unknown token stays visible in residual.
+        let pf = parse_facets("jazz da praiana");
+        assert_eq!(pf.facets.genre.as_deref(), Some("jazz"));
+        assert_eq!(pf.residual, vec!["praiana".to_string()]);
+        // Slot overwrite lands in residual, never silently dropped.
+        let pf = parse_facets("samba jazz");
+        assert_eq!(pf.facets.genre.as_deref(), Some("samba"));
+        assert_eq!(pf.residual, vec!["jazz".to_string()]);
+        // Close-but-unknown forms do not match: rock has no open-ended stem.
+        let pf = parse_facets("rockero");
+        assert_eq!(pf.facets.genre, None);
+        assert_eq!(pf.residual, vec!["rockero".to_string()]);
+    }
+
+    #[test]
+    fn pt_accents_fold() {
+        // Accented PT forms fold to plain ASCII and match plain-form entries.
+        let pf = parse_facets("forró");
+        assert_eq!(pf.facets.genre.as_deref(), Some("forro"));
+        assert!(pf.residual.is_empty(), "residual: {:?}", pf.residual);
+        let pf = parse_facets("eletrônica");
+        assert_eq!(pf.facets.genre.as_deref(), Some("electronic"));
+        let pf = parse_facets("estação sertanejo");
+        assert!(pf.facets.station_requested);
+        assert_eq!(pf.facets.genre.as_deref(), Some("sertanejo"));
+        assert!(pf.residual.is_empty(), "residual: {:?}", pf.residual);
+        // "música" is a stop word, "brasileira" a region stem.
+        let pf = parse_facets("música brasileira");
+        assert_eq!(pf.facets.region.as_deref(), Some("brazilian"));
+        assert_eq!(pf.matched_count, 1);
+        assert!(pf.residual.is_empty(), "residual: {:?}", pf.residual);
+        // Unknown accented token folds on the way into residual too.
+        let pf = parse_facets("jazz índio");
+        assert_eq!(pf.residual, vec!["indio".to_string()]);
+    }
+
+    #[test]
+    fn en_ru_no_pt_collision_regression() {
+        // Bare PT decade/zero tokens must not fire eras for EN/RU queries.
+        let pf = parse_facets("zero");
+        assert_eq!(pf.facets.era, None);
+        let pf = parse_facets("топ 10 рок");
+        assert_eq!(pf.facets.era, None);
+        assert_eq!(pf.facets.genre.as_deref(), Some("rock"));
+        let pf = parse_facets("50 cent");
+        assert_eq!(pf.facets.era, None);
+        // Removed PT stop words survive into residual instead.
+        let pf = parse_facets("no doubt");
+        assert_eq!(pf.residual, vec!["no".to_string(), "doubt".to_string()]);
+    }
+
+    #[test]
+    fn pt_folding_covers_all_fields() {
+        // Plural station word + genre: every normalized field participates.
+        let pf = parse_facets("estações rock");
+        assert!(pf.facets.station_requested);
+        assert_eq!(pf.facets.genre.as_deref(), Some("rock"));
+        assert!(pf.residual.is_empty(), "residual: {:?}", pf.residual);
+        // fold_lex_str covers the full PT accent set.
+        assert_eq!(fold_lex_str("forró"), "forro");
+        assert_eq!(fold_lex_str("eletrônica"), "eletronica");
+        assert_eq!(fold_lex_str("estações"), "estacoes");
+        assert_eq!(fold_lex_str("canções"), "cancoes");
+        assert_eq!(fold_lex_str("niño"), "nino");
+        assert_eq!(fold_lex_str("caffè"), "caffe");
     }
 }
