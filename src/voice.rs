@@ -467,6 +467,26 @@ static RE_EN_BARE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(?:play|put\s+on)\s+apple\s+music$|^apple\s+music$").expect("RE_EN_BARE compiles")
 });
 
+/// PT lead form: `apple music toque/toca/coloca/coloque/bota/ponha/poe/reproduza X`.
+static RE_PT_PLAY_LEAD: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^apple\s+music\s+(?:toca(?:r)?|toque|coloca(?:r)?|coloque|bota(?:r)?|ponha|p[oõ]e|reproduza|reproduzir)\s+(.+?)(?:\s+por\s+favor)?\s*$",
+    )
+    .expect("RE_PT_PLAY_LEAD compiles")
+});
+
+/// PT trail form: `toque X no/na/pelo/pela (o|a)? apple music (por favor)?`.
+static RE_PT_PLAY_TRAIL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:toca(?:r)?|toque|coloca(?:r)?|coloque|bota(?:r)?|ponha|p[oõ]e|reproduza|reproduzir)\s+(.+?)\s+(?:no|na|pelo|pela)\s+(?:o\s+|a\s+)?apple\s+music(?:\s+por\s+favor)?\s*$")
+        .expect("RE_PT_PLAY_TRAIL compiles")
+});
+
+/// Bare PT play: `toque (no|na|pelo|pela)? (o|a)? apple music (por favor)?` -> resume or favorites.
+static RE_PT_BARE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:toca(?:r)?|toque|coloca(?:r)?|coloque|bota(?:r)?|ponha|p[oõ]e|reproduza|reproduzir)\s+(?:(?:no|na|pelo|pela)\s+)?(?:o\s+|a\s+)?apple\s+music(?:\s+por\s+favor)?\s*$")
+        .expect("RE_PT_BARE compiles")
+});
+
 // ------------------------------------------------------------ intents
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1156,6 +1176,10 @@ fn parse_play_query(text: &str) -> Option<PlayIntent> {
         caps[1].to_string()
     } else if let Some(caps) = RE_EN_PLAY_TRAIL.captures(&norm) {
         caps[1].to_string()
+    } else if let Some(caps) = RE_PT_PLAY_LEAD.captures(&norm) {
+        caps[1].to_string()
+    } else if let Some(caps) = RE_PT_PLAY_TRAIL.captures(&norm) {
+        caps[1].to_string()
     } else if RE_MARKER.is_match(&norm)
         && RE_VERB.is_match(&norm)
         && let Some(ref_str) = named_radio_station_ref(&norm)
@@ -1175,7 +1199,7 @@ fn parse_play_query(text: &str) -> Option<PlayIntent> {
         let stripped = RE_VERB.replace(&norm, "");
         let stripped = RE_MARKER.replace_all(&stripped, " ");
         stripped.split_whitespace().collect::<Vec<_>>().join(" ")
-    } else if RE_EN_BARE.is_match(&norm) {
+    } else if RE_EN_BARE.is_match(&norm) || RE_PT_BARE.is_match(&norm) {
         return Some(PlayIntent {
             ref_str: None,
             query: String::new(),
@@ -2431,5 +2455,47 @@ mod tests {
         assert_eq!(i.facets, None);
         assert_eq!(i.ref_str, None);
         assert_eq!(i.query, "инди рок нулевых");
+    }
+
+    #[test]
+    fn play_pt_jazz_sleep() {
+        let i = intent("Toque jazz para dormir no Apple Music");
+        let facets = i.facets.as_ref().expect("facets");
+        assert_eq!(facets.genre.as_deref(), Some("jazz"));
+        assert_eq!(facets.mood.as_deref(), Some("sleep"));
+        assert_eq!(i.ref_str, None);
+    }
+
+    #[test]
+    fn play_pt_bare_and_polite() {
+        let i = intent("Toque no Apple Music");
+        assert!(i.resume_or_fav);
+        let i = intent("Reproduza jazz para dormir na Apple Music por favor");
+        let facets = i.facets.as_ref().expect("facets");
+        assert_eq!(facets.genre.as_deref(), Some("jazz"));
+        assert_eq!(facets.mood.as_deref(), Some("sleep"));
+    }
+
+    #[test]
+    fn play_pt_rock_brazilian_2000s() {
+        let i = intent("Toca rock brasileiro anos 2000 na Apple Music");
+        let facets = i.facets.as_ref().expect("facets");
+        assert_eq!(facets.genre.as_deref(), Some("rock"));
+        assert_eq!(facets.region.as_deref(), Some("brazilian"));
+        assert_eq!(facets.era.as_deref(), Some("2000s"));
+    }
+
+    #[test]
+    fn play_pt_baile_funk_2000s() {
+        let i = intent("Apple Music toque funk carioca anos 2000");
+        let facets = i.facets.as_ref().expect("facets");
+        assert_eq!(facets.genre.as_deref(), Some("baile-funk"));
+        assert_eq!(facets.era.as_deref(), Some("2000s"));
+    }
+
+    #[test]
+    fn play_pt_plain_speech_not_handled() {
+        // No Apple Music marker -> not a play command, no regression.
+        assert!(parse_play_query("Toque jazz para dormir").is_none());
     }
 }
