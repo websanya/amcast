@@ -47,6 +47,8 @@ pub enum TonearmError {
     StorefrontMismatch(String),
     #[error("playback failed: {0}")]
     PlaybackFailed(String),
+    #[error("conflict: {0}")]
+    Conflict(String),
     #[error("{0}")]
     Other(String),
 }
@@ -118,6 +120,63 @@ pub struct ControlRequest {
     /// shuffle / repeat / autoplay value (`on`, `off`, `toggle`, `one`, `all`, `none`).
     #[serde(default)]
     pub value: Option<String>,
+}
+
+/// `PATCH /v1/queue` body (`remove`, `move`, `clear`).
+#[derive(Debug, Clone, Deserialize)]
+pub struct QueueEditRequest {
+    pub op: String,
+    #[serde(default)]
+    pub index: Option<usize>,
+    #[serde(default)]
+    pub from: Option<usize>,
+    #[serde(default)]
+    pub to: Option<usize>,
+    #[serde(default, alias = "expectedId")]
+    pub expected_id: Option<String>,
+}
+
+impl QueueEditRequest {
+    pub fn validate(&self) -> Result<Value, TonearmError> {
+        let op = self.op.trim().to_lowercase();
+        match op.as_str() {
+            "remove" => {
+                let index = self.index.ok_or_else(|| {
+                    TonearmError::BadRef("queue remove requires index".to_string())
+                })?;
+                let mut obj = json!({ "op": "remove", "index": index });
+                if let Some(eid) = self
+                    .expected_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    obj["expectedId"] = json!(eid);
+                }
+                Ok(obj)
+            }
+            "move" => {
+                let from = self.from.ok_or_else(|| {
+                    TonearmError::BadRef("queue move requires from and to".to_string())
+                })?;
+                let to = self.to.ok_or_else(|| {
+                    TonearmError::BadRef("queue move requires from and to".to_string())
+                })?;
+                let mut obj = json!({ "op": "move", "from": from, "to": to });
+                if let Some(eid) = self
+                    .expected_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    obj["expectedId"] = json!(eid);
+                }
+                Ok(obj)
+            }
+            "clear" => Ok(json!({ "op": "clear" })),
+            other => Err(TonearmError::BadRef(format!("unknown queue op: {other}"))),
+        }
+    }
 }
 
 /// In-memory hub snapshot; [`MusicKitService::snapshot_state`] hands it out
@@ -662,6 +721,39 @@ impl MusicKitService {
         .await
     }
 
+    pub async fn queue_edit(&self, req: QueueEditRequest) -> Result<Value, TonearmError> {
+        let payload = req.validate()?;
+        let _guard = self.play_lock.lock().await;
+        let value = self
+            .eval(
+                &format!("window.__tonearm.queueEdit({payload})"),
+                Duration::from_secs(10),
+            )
+            .await?;
+        if value.get("ok").and_then(Value::as_bool) == Some(false) {
+            let err = value
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("queue_edit_failed");
+            match err {
+                "queue_conflict" => return Err(TonearmError::Conflict(err.to_string())),
+                "musickit_not_ready" => {
+                    return Err(TonearmError::PlaybackFailed(err.to_string()));
+                }
+                "queue_edit_unsupported" | "position_unknown" | "queue_move_failed" => {
+                    return Err(TonearmError::Other(err.to_string()));
+                }
+                "index_out_of_range"
+                | "cannot_remove_current_item"
+                | "cannot_move_current_item"
+                | "cannot_modify_history_item"
+                | "invalid_queue_op" => return Err(TonearmError::BadRef(err.to_string())),
+                _ => return Err(TonearmError::Other(err.to_string())),
+            }
+        }
+        Ok(value)
+    }
+
     pub async fn rate(&self, value: i8, skip_on_dislike: bool) -> Result<Value, TonearmError> {
         self.eval(
             &format!("window.__tonearm.rate({value}, {skip_on_dislike})"),
@@ -927,5 +1019,109 @@ mod tests {
 
         let missing = json!({ "error": "playback_failed" });
         assert_eq!(error_detail(&missing, "fallback_code"), "fallback_code");
+    }
+
+    #[test]
+    fn queue_edit_remove_requires_index() {
+        let req = QueueEditRequest {
+            op: "remove".into(),
+            index: None,
+            from: None,
+            to: None,
+            expected_id: None,
+        };
+        assert!(matches!(req.validate(), Err(TonearmError::BadRef(_))));
+    }
+
+    #[test]
+    fn queue_edit_move_requires_from_and_to() {
+        let req = QueueEditRequest {
+            op: "move".into(),
+            index: None,
+            from: Some(1),
+            to: None,
+            expected_id: None,
+        };
+        assert!(matches!(req.validate(), Err(TonearmError::BadRef(_))));
+        let req = QueueEditRequest {
+            op: "move".into(),
+            index: None,
+            from: None,
+            to: Some(2),
+            expected_id: None,
+        };
+        assert!(matches!(req.validate(), Err(TonearmError::BadRef(_))));
+    }
+
+    #[test]
+    fn queue_edit_unknown_op_rejected() {
+        let req = QueueEditRequest {
+            op: "shuffle".into(),
+            index: None,
+            from: None,
+            to: None,
+            expected_id: None,
+        };
+        assert!(matches!(req.validate(), Err(TonearmError::BadRef(_))));
+    }
+
+    #[test]
+    fn queue_edit_expected_id_serializes() {
+        let req = QueueEditRequest {
+            op: "remove".into(),
+            index: Some(2),
+            from: None,
+            to: None,
+            expected_id: Some("123".into()),
+        };
+        assert_eq!(
+            req.validate().unwrap(),
+            json!({ "op": "remove", "index": 2, "expectedId": "123" })
+        );
+        let req = QueueEditRequest {
+            op: "move".into(),
+            index: None,
+            from: Some(0),
+            to: Some(2),
+            expected_id: Some("123".into()),
+        };
+        assert_eq!(
+            req.validate().unwrap(),
+            json!({ "op": "move", "from": 0, "to": 2, "expectedId": "123" })
+        );
+    }
+
+    #[test]
+    fn queue_edit_valid_ops() {
+        let req = QueueEditRequest {
+            op: " REMOVE ".into(),
+            index: Some(3),
+            from: None,
+            to: None,
+            expected_id: None,
+        };
+        assert_eq!(
+            req.validate().unwrap(),
+            json!({ "op": "remove", "index": 3 })
+        );
+        let req = QueueEditRequest {
+            op: "move".into(),
+            index: None,
+            from: Some(0),
+            to: Some(2),
+            expected_id: None,
+        };
+        assert_eq!(
+            req.validate().unwrap(),
+            json!({ "op": "move", "from": 0, "to": 2 })
+        );
+        let req = QueueEditRequest {
+            op: "CLEAR".into(),
+            index: None,
+            from: None,
+            to: None,
+            expected_id: None,
+        };
+        assert_eq!(req.validate().unwrap(), json!({ "op": "clear" }));
     }
 }

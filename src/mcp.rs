@@ -348,12 +348,25 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "op": {
                         "type": "string",
-                        "enum": ["library_add", "playlist_add", "queue_list", "queue_add"]
+                        "enum": [
+                            "library_add",
+                            "playlist_add",
+                            "queue_list",
+                            "queue_add",
+                            "queue_remove",
+                            "queue_move",
+                            "queue_clear"
+                        ]
                     },
                     "playlist": { "type": "string", "description": "Playlist name for playlist_add" },
                     "id": { "type": "string", "description": "Catalog or library id" },
                     "ref": { "type": "string", "description": "Semantic ref for queue_add" },
                     "query": { "type": "string", "description": "Search query for queue_add" },
+                    "position": { "type": "string", "enum": ["next", "later"], "description": "Insert position for queue_add" },
+                    "index": { "type": "integer", "minimum": 0, "description": "Queue item index for queue_remove" },
+                    "from": { "type": "integer", "minimum": 0, "description": "Source queue index for queue_move" },
+                    "to": { "type": "integer", "minimum": 0, "description": "Destination queue index for queue_move" },
+                    "expected_id": { "type": "string", "description": "Optional item id guard for queue_remove/queue_move (409 on mismatch)" },
                     "limit": { "type": "integer", "minimum": 1, "description": "Queue page size for queue_list" }
                 },
                 "required": ["op"],
@@ -601,7 +614,55 @@ async fn tonearm_library(state: &AppState, args: &Value) -> ToolOutcome {
                     body[key] = json!(value);
                 }
             }
+            if let Some(position) = arg_str(args, "position") {
+                if position != "next" && position != "later" {
+                    return tool_err("position must be 'next' or 'later'");
+                }
+                body["position"] = json!(position);
+            }
             state.queue_add(body).await
+        }
+        "queue_remove" => {
+            let Some(index) = arg_usize(args, "index") else {
+                return tool_err("queue_remove requires integer argument: index");
+            };
+            state
+                .queue_edit(crate::musickit::QueueEditRequest {
+                    op: "remove".into(),
+                    index: Some(index),
+                    from: None,
+                    to: None,
+                    expected_id: arg_str(args, "expected_id"),
+                })
+                .await
+        }
+        "queue_move" => {
+            let Some(from) = arg_usize(args, "from") else {
+                return tool_err("queue_move requires integer argument: from");
+            };
+            let Some(to) = arg_usize(args, "to") else {
+                return tool_err("queue_move requires integer argument: to");
+            };
+            state
+                .queue_edit(crate::musickit::QueueEditRequest {
+                    op: "move".into(),
+                    index: None,
+                    from: Some(from),
+                    to: Some(to),
+                    expected_id: arg_str(args, "expected_id"),
+                })
+                .await
+        }
+        "queue_clear" => {
+            state
+                .queue_edit(crate::musickit::QueueEditRequest {
+                    op: "clear".into(),
+                    index: None,
+                    from: None,
+                    to: None,
+                    expected_id: None,
+                })
+                .await
         }
         other => return tool_err(format!("unknown op: {other}")),
     };
@@ -879,6 +940,18 @@ mod tests {
 
         let library = find_tool(arr, "tonearm_library").expect("library");
         assert_eq!(library["inputSchema"]["required"], json!(["op"]));
+        let ops = library["inputSchema"]["properties"]["op"]["enum"]
+            .as_array()
+            .expect("op enum");
+        for op in ["queue_remove", "queue_move", "queue_clear"] {
+            assert!(ops.contains(&json!(op)), "tonearm_library missing op {op}");
+        }
+        let lib_props = library["inputSchema"]["properties"]
+            .as_object()
+            .expect("library properties");
+        for key in ["position", "index", "from", "to"] {
+            assert!(lib_props.contains_key(key), "tonearm_library missing {key}");
+        }
 
         let play = find_tool(arr, "tonearm_play").expect("play");
         let props = play["inputSchema"]["properties"]

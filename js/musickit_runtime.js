@@ -351,9 +351,29 @@
 
   function queueLengthOf(mk) {
     if (!mk) return null;
+    if (mk.queue && isNum(mk.queue.length)) return mk.queue.length;
     if (isNum(mk.queueLength)) return mk.queueLength;
+    if (Array.isArray(mk.queue && mk.queue.items)) return mk.queue.items.length;
     if (Array.isArray(mk.queue)) return mk.queue.length;
     return null;
+  }
+
+  function queueItemsOf(mk) {
+    if (Array.isArray(mk.queue && mk.queue.items)) return mk.queue.items;
+    if (Array.isArray(mk.queue)) return mk.queue;
+    if (Array.isArray(mk.playQueue)) return mk.playQueue;
+    return [];
+  }
+
+  function queuePositionOf(mk, items) {
+    if (mk.queue && isNum(mk.queue.position)) return mk.queue.position;
+    if (isNum(mk.nowPlayingItemIndex)) return mk.nowPlayingItemIndex;
+    const cur = mk.nowPlayingItem;
+    if (cur && Array.isArray(items)) {
+      const idx = items.findIndex((x) => x && (x === cur || x.id === cur.id));
+      if (idx >= 0) return idx;
+    }
+    return -1;
   }
 
   /** Wait until mk.isPlaying && (live || currentPlaybackTime > 0), up to
@@ -2297,28 +2317,35 @@
       const mk = getMk();
       if (!mk) return { ok: false, error: 'musickit_not_ready' };
 
-      const q = Array.isArray(mk.queue) ? mk.queue
-              : (Array.isArray(mk.playQueue) ? mk.playQueue : []);
+      const items = queueItemsOf(mk);
+      const position = queuePositionOf(mk, items);
       const cur = mk.nowPlayingItem || null;
       const lim = Math.max(0, Number(limit) || 10);
+      const start = position >= 0 ? position + 1 : 0;
 
-      let position = 0;
-      if (cur && q.length) {
-        const idx = q.findIndex((x) => x && (x === cur || x.id === cur.id));
-        if (idx >= 0) position = idx;
-      }
-
-      const upcoming = q.slice(position + 1, position + 1 + lim).map((x) => ({
+      const upcoming = items.slice(start, start + lim).map((x, i) => ({
+        index: start + i,
+        id: (x && x.id) || null,
+        catalogId: catalogIdOf(x),
         title: itemTitle(x),
         artist: itemArtist(x),
-        id: (x && x.id) || null,
+        album: (x && x.attributes && x.attributes.albumName) || null,
       }));
+
+      const curItem = position >= 0 && items[position] ? items[position] : cur;
+      const current = curItem ? {
+        id: (curItem && curItem.id) || null,
+        catalogId: catalogIdOf(curItem),
+        title: itemTitle(curItem),
+        artist: itemArtist(curItem),
+        album: (curItem && curItem.attributes && curItem.attributes.albumName) || null,
+      } : null;
 
       return {
         ok: true,
         position,
-        length: queueLengthOf(mk) != null ? queueLengthOf(mk) : q.length,
-        current: cur ? { title: itemTitle(cur), artist: itemArtist(cur), id: cur.id || null } : null,
+        length: queueLengthOf(mk),
+        current,
         upcoming,
       };
     } catch (e) {
@@ -2372,6 +2399,157 @@
         fn.call(mk, { songs: ids }); // defensive signature fallback
       }
       return { ok: true, position, label, added: ids };
+    } catch (e) {
+      return err(e);
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // 6b. queueEdit(params) — remove / move / clear queue items
+  // ---------------------------------------------------------------------------
+  function clearNextManifestIfNeeded(mk, touchedNext) {
+    if (!touchedNext) return;
+    try {
+      if (mk && mk._mediaItemPlayback &&
+          typeof mk._mediaItemPlayback.clearNextManifest === 'function') {
+        mk._mediaItemPlayback.clearNextManifest();
+      }
+    } catch (_) { /* best effort */ }
+  }
+
+  async function queueEdit(params = {}) {
+    try {
+      const mk = getMk();
+      if (!mk) return { ok: false, error: 'musickit_not_ready' };
+      if (!mk.queue || typeof mk.queue !== 'object') {
+        return { ok: false, error: 'queue_edit_unsupported' };
+      }
+      const p = params || {};
+      const op = String(p.op || '').toLowerCase();
+      const items = queueItemsOf(mk);
+      const position = queuePositionOf(mk, items);
+      if (position < 0 && mk.nowPlayingItem) return { ok: false, error: 'position_unknown' };
+      const expectedId = String(p.expectedId || p.expected_id || '').trim();
+      const matchesExpected = (it) =>
+        !expectedId ||
+        (it &&
+          (String(it.id || '') === expectedId ||
+            String(catalogIdOf(it) || '') === expectedId));
+
+      if (op === 'remove') {
+        const index = p.index;
+        if (!Number.isInteger(index) || index < 0 || index >= items.length) {
+          return { ok: false, error: 'index_out_of_range' };
+        }
+        if (index === position) return { ok: false, error: 'cannot_remove_current_item' };
+        if (position >= 0 && index < position) return { ok: false, error: 'cannot_modify_history_item' };
+        if (!matchesExpected(items[index])) return { ok: false, error: 'queue_conflict' };
+        if (typeof mk.queue.splice !== 'function') return { ok: false, error: 'queue_edit_unsupported' };
+        const target = items[index];
+        mk.queue.splice(index, 1);
+        clearNextManifestIfNeeded(mk, position >= 0 && index === position + 1);
+        return {
+          ok: true,
+          op: 'remove',
+          index,
+          removed: {
+            id: (target && target.id) || null,
+            title: itemTitle(target),
+            artist: itemArtist(target),
+          },
+          position: queuePositionOf(mk, queueItemsOf(mk)),
+          length: queueLengthOf(mk),
+        };
+      }
+
+      if (op === 'move') {
+        const from = p.from;
+        const to = p.to;
+        if (!Number.isInteger(from) || !Number.isInteger(to) ||
+            from < 0 || from >= items.length || to < 0 || to >= items.length) {
+          return { ok: false, error: 'index_out_of_range' };
+        }
+        if (from === position || to === position) return { ok: false, error: 'cannot_move_current_item' };
+        if (position >= 0 && (from < position || to < position)) {
+          return { ok: false, error: 'cannot_modify_history_item' };
+        }
+        if (!matchesExpected(items[from])) return { ok: false, error: 'queue_conflict' };
+        if (from === to) {
+          return { ok: true, op: 'move', from, to, noop: true, position, length: queueLengthOf(mk) };
+        }
+        const target = items[from];
+        let moved;
+        if (typeof mk.queue.spliceQueueItems === 'function') {
+          moved = mk.queue.spliceQueueItems(from, 1);
+        } else if (typeof mk.queue.splice === 'function') {
+          moved = mk.queue.splice(from, 1);
+        } else {
+          return { ok: false, error: 'queue_edit_unsupported' };
+        }
+        if (!Array.isArray(moved) || moved.length !== 1) {
+          return { ok: false, error: 'queue_move_failed' };
+        }
+        try {
+          if (typeof mk.queue.spliceQueueItems === 'function') {
+            mk.queue.spliceQueueItems(to, 0, moved);
+          } else {
+            mk.queue.splice(to, 0, moved);
+          }
+        } catch (insertErr) {
+          if (queueItemsOf(mk).length === items.length - 1) {
+            try {
+              if (typeof mk.queue.spliceQueueItems === 'function') {
+                mk.queue.spliceQueueItems(from, 0, moved);
+              } else {
+                mk.queue.splice(from, 0, moved);
+              }
+            } catch (_) {}
+          }
+          throw insertErr;
+        }
+        if (target && target.id) {
+          const atTo = queueItemsOf(mk)[to];
+          if (!atTo || String(atTo.id || '') !== String(target.id)) {
+            return { ok: false, error: 'queue_move_failed' };
+          }
+        }
+        clearNextManifestIfNeeded(mk, position >= 0 && (from === position + 1 || to === position + 1));
+        return {
+          ok: true,
+          op: 'move',
+          from,
+          to,
+          moved: {
+            id: (target && target.id) || null,
+            title: itemTitle(target),
+            artist: itemArtist(target),
+          },
+          position: queuePositionOf(mk, queueItemsOf(mk)),
+          length: queueLengthOf(mk),
+        };
+      }
+
+      if (op === 'clear') {
+        const start = position >= 0 ? position + 1 : 0;
+        const cleared = Math.max(0, items.length - start);
+        if (typeof mk.queue.clearAfterCurrent === 'function') {
+          mk.queue.clearAfterCurrent();
+        } else if (typeof mk.queue.splice === 'function') {
+          if (cleared > 0) mk.queue.splice(start, cleared);
+        } else {
+          return { ok: false, error: 'queue_edit_unsupported' };
+        }
+        clearNextManifestIfNeeded(mk, true);
+        return {
+          ok: true,
+          op: 'clear',
+          cleared,
+          position: queuePositionOf(mk, queueItemsOf(mk)),
+          length: queueLengthOf(mk),
+        };
+      }
+
+      return { ok: false, error: 'invalid_queue_op' };
     } catch (e) {
       return err(e);
     }
@@ -2584,6 +2762,7 @@
     control,
     queue,
     queueAdd,
+    queueEdit,
     rate,
     libraryAdd,
     playlistAdd,

@@ -12,7 +12,7 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt};
 use serde::Deserialize;
@@ -21,7 +21,9 @@ use subtle::ConstantTimeEq;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::{BroadcastStream, ReceiverStream};
 
-use crate::musickit::{ControlRequest, HubState, MusicKitService, PlayRequest, TonearmError};
+use crate::musickit::{
+    ControlRequest, HubState, MusicKitService, PlayRequest, QueueEditRequest, TonearmError,
+};
 use crate::refs::BrowseCategory;
 
 /// Shared hub state: [`MusicKitService`] is already `Arc`-shaped internally.
@@ -50,7 +52,14 @@ pub fn router(service: Arc<MusicKitService>) -> Router {
         .route("/v1/play", post(play))
         .route("/v1/control", post(control))
         .route("/v1/browse/{category}", get(browse))
-        .route("/v1/queue", get(queue_list).post(queue_add))
+        .route(
+            "/v1/queue",
+            get(queue_list)
+                .post(queue_add)
+                .patch(queue_edit)
+                .delete(queue_clear),
+        )
+        .route("/v1/queue/{index}", delete(queue_remove_index))
         .route("/v1/rate", post(rate))
         .route("/v1/library/add", post(library_add))
         .route("/v1/playlists/add", post(playlist_add))
@@ -383,6 +392,41 @@ async fn queue_add(State(state): State<AppState>, Json(body): Json<Value>) -> Re
     }
 }
 
+async fn queue_edit(State(state): State<AppState>, Json(req): Json<QueueEditRequest>) -> Response {
+    match state.queue_edit(req).await {
+        Ok(value) => json_reply(StatusCode::OK, value),
+        Err(err) => error_response(&err),
+    }
+}
+
+async fn queue_clear(State(state): State<AppState>) -> Response {
+    let req = QueueEditRequest {
+        op: "clear".to_string(),
+        index: None,
+        from: None,
+        to: None,
+        expected_id: None,
+    };
+    match state.queue_edit(req).await {
+        Ok(value) => json_reply(StatusCode::OK, value),
+        Err(err) => error_response(&err),
+    }
+}
+
+async fn queue_remove_index(State(state): State<AppState>, Path(index): Path<usize>) -> Response {
+    let req = QueueEditRequest {
+        op: "remove".to_string(),
+        index: Some(index),
+        from: None,
+        to: None,
+        expected_id: None,
+    };
+    match state.queue_edit(req).await {
+        Ok(value) => json_reply(StatusCode::OK, value),
+        Err(err) => error_response(&err),
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub struct RateBody {
     /// -1 dislike, 0 neutral, 1 like.
@@ -485,6 +529,10 @@ fn error_response(err: &TonearmError) -> Response {
         TonearmError::PlaybackFailed(msg) => json_reply(
             StatusCode::SERVICE_UNAVAILABLE,
             json!({"ok": false, "error": msg, "code": "playback_failed"}),
+        ),
+        TonearmError::Conflict(msg) => json_reply(
+            StatusCode::CONFLICT,
+            json!({"error": "conflict", "message": msg}),
         ),
         TonearmError::Other(msg) => json_reply(
             StatusCode::BAD_GATEWAY,
