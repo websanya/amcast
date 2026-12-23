@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
 
-use crate::audio::{Mp3Bus, set_monitor_mute};
+use crate::audio::{FlacBus, Mp3Bus, set_monitor_mute};
 use crate::cdp::CdpClient;
 use crate::config::Config;
 use crate::facet::PlayFacets;
@@ -100,6 +100,8 @@ pub struct PlayResponse {
     pub is_live: bool,
     pub cut_seq: u64,
     pub stream_url: String,
+    pub flac_cut_seq: u64,
+    pub flac_stream_url: String,
 }
 
 /// `POST /v1/control` body.
@@ -192,6 +194,8 @@ pub struct HubState {
     pub is_live: bool,
     pub cut_seq: u64,
     pub stream_url: Option<String>,
+    pub flac_cut_seq: u64,
+    pub flac_stream_url: Option<String>,
     pub clients: usize,
     pub updated_unix: i64,
 }
@@ -203,6 +207,7 @@ pub struct MusicKitService {
     supervisor: Arc<ChromeSupervisor>,
     cdp: Arc<CdpClient>,
     bus: Arc<Mp3Bus>,
+    flac_bus: Arc<FlacBus>,
     play_lock: Arc<tokio::sync::Mutex<()>>,
     /// Bumped by every player-facing action; stale timers compare against it.
     play_gen: Arc<AtomicU64>,
@@ -215,12 +220,14 @@ impl MusicKitService {
     pub fn new(config: Config, supervisor: Arc<ChromeSupervisor>) -> Self {
         let (events_tx, _) = broadcast::channel(256);
         let bus = supervisor.bus().clone();
+        let flac_bus = supervisor.flac_bus().clone();
         let cdp = Arc::new(supervisor.cdp().clone());
         Self {
             config,
             supervisor,
             cdp,
             bus,
+            flac_bus,
             play_lock: Arc::new(tokio::sync::Mutex::new(())),
             play_gen: Arc::new(AtomicU64::new(0)),
             status: Arc::new(std::sync::RwLock::new(HubState::default())),
@@ -239,6 +246,15 @@ impl MusicKitService {
 
     pub fn bus(&self) -> &Arc<Mp3Bus> {
         &self.bus
+    }
+
+    pub fn flac_bus(&self) -> &Arc<FlacBus> {
+        &self.flac_bus
+    }
+
+    /// Combined live-stream clients across the MP3 and FLAC buses.
+    pub fn active_stream_clients(&self) -> usize {
+        self.bus.active_clients() + self.flac_bus.active_clients()
     }
 
     /// Session health reported by the supervisor (storefront / preview state).
@@ -276,6 +292,28 @@ impl MusicKitService {
         }
     }
 
+    /// Absolute URL clients should attach to for the FLAC live stream.
+    pub fn flac_stream_url(&self) -> String {
+        format!("{}/live.flac", self.config.stream_base_url())
+    }
+
+    /// FLAC stream URL pinned to `flac_cut_seq`. Same token rule as
+    /// `stream_url_at`: only the dedicated read-only `stream_token`, never
+    /// the admin `api_token`.
+    pub fn flac_stream_url_at(&self, flac_cut_seq: u64) -> String {
+        let base = self.flac_stream_url();
+        match self
+            .config
+            .stream_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+        {
+            Some(tok) => format!("{base}?from={flac_cut_seq}&token={tok}"),
+            None => format!("{base}?from={flac_cut_seq}"),
+        }
+    }
+
     /// Instant in-memory snapshot — no CDP round-trip.
     pub fn snapshot_state(&self) -> HubState {
         let mut st = self
@@ -283,7 +321,7 @@ impl MusicKitService {
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
-        st.clients = self.bus.active_clients();
+        st.clients = self.active_stream_clients();
         st
     }
 
@@ -411,6 +449,7 @@ impl MusicKitService {
         // unmute and publish the new state. A successful full playback also
         // proves the session is healthy — transient boot failures self-heal.
         let cut_seq = self.bus.mark_cut();
+        let flac_cut_seq = self.flac_bus.mark_cut();
         set_monitor_mute(&self.config.pulse_sink, false);
         self.supervisor.mark_session_healthy();
 
@@ -423,6 +462,7 @@ impl MusicKitService {
             .unwrap_or(false);
         let now = value.get("now").cloned().unwrap_or(Value::Null);
         let stream_url = self.stream_url_at(cut_seq);
+        let flac_stream_url = self.flac_stream_url_at(flac_cut_seq);
 
         {
             let mut st = self
@@ -438,6 +478,8 @@ impl MusicKitService {
             st.is_live = is_live;
             st.cut_seq = cut_seq;
             st.stream_url = Some(stream_url.clone());
+            st.flac_cut_seq = flac_cut_seq;
+            st.flac_stream_url = Some(flac_stream_url.clone());
             st.updated_unix = now_unix();
         }
         let _ = self.events_tx.send(json!({
@@ -456,6 +498,8 @@ impl MusicKitService {
             is_live,
             cut_seq,
             stream_url,
+            flac_cut_seq,
+            flac_stream_url,
         })
     }
 
@@ -475,6 +519,7 @@ impl MusicKitService {
                 self.cancel_sleep_timer().await;
                 set_monitor_mute(&self.config.pulse_sink, true);
                 self.bus.close_streams();
+                self.flac_bus.close_streams();
                 let _guard = self.play_lock.lock().await;
                 {
                     let mut st = self
@@ -486,6 +531,7 @@ impl MusicKitService {
                     if stopped {
                         st.active = false;
                         st.stream_url = None;
+                        st.flac_stream_url = None;
                     }
                     st.updated_unix = now_unix();
                 }
@@ -528,6 +574,7 @@ impl MusicKitService {
                 let play_gen = Arc::clone(&self.play_gen);
                 let play_lock = Arc::clone(&self.play_lock);
                 let cdp = Arc::clone(&self.cdp);
+                let flac_bus = Arc::clone(&self.flac_bus);
                 let handle = tokio::spawn(async move {
                     tokio::time::sleep(Duration::from_secs(u64::from(minutes) * 60)).await;
                     let _guard = play_lock.lock().await;
@@ -536,6 +583,7 @@ impl MusicKitService {
                     }
                     set_monitor_mute(&sink, true);
                     bus.close_streams();
+                    flac_bus.close_streams();
                     let _ = cdp
                         .eval_json(
                             r#"window.__tonearm.control("pause", {})"#,
@@ -590,6 +638,7 @@ impl MusicKitService {
                     st.playing = true;
                     st.paused_by = None;
                     st.cut_seq = self.bus.current_cut();
+                    st.flac_cut_seq = self.flac_bus.current_cut();
                     if let Some(t) = json_str(&value, "title") {
                         st.title = Some(t);
                     }
@@ -671,6 +720,7 @@ impl MusicKitService {
         self.cancel_sleep_timer().await;
         set_monitor_mute(&self.config.pulse_sink, true);
         self.bus.close_streams();
+        self.flac_bus.close_streams();
         {
             let mut st = self
                 .status
@@ -825,7 +875,7 @@ impl MusicKitService {
                     terminal_streak = 0;
                     continue;
                 }
-                if this.bus.active_clients() == 0 {
+                if this.active_stream_clients() == 0 {
                     terminal_streak = 0;
                     let since = *idle_since.get_or_insert_with(Instant::now);
                     if since.elapsed() >= Duration::from_secs(this.config.idle_pause_secs) {
@@ -922,13 +972,14 @@ impl MusicKitService {
 
     async fn watchdog_pause(&self) {
         let _guard = self.play_lock.lock().await;
-        if self.bus.active_clients() > 0 {
+        if self.active_stream_clients() > 0 {
             return;
         }
         self.play_gen.fetch_add(1, Ordering::SeqCst);
         self.cancel_sleep_timer().await;
         set_monitor_mute(&self.config.pulse_sink, true);
         self.bus.close_streams();
+        self.flac_bus.close_streams();
         let req = ControlRequest {
             action: "pause".to_string(),
             ..Default::default()
@@ -955,6 +1006,7 @@ impl MusicKitService {
         self.cancel_sleep_timer().await;
         set_monitor_mute(&self.config.pulse_sink, true);
         self.bus.close_streams();
+        self.flac_bus.close_streams();
         {
             let mut st = self
                 .status
@@ -964,6 +1016,7 @@ impl MusicKitService {
             st.active = false;
             st.paused_by = Some(format!("terminal:{state}"));
             st.stream_url = None;
+            st.flac_stream_url = None;
             st.updated_unix = now_unix();
         }
         let _ = self.events_tx.send(json!({

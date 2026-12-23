@@ -258,6 +258,8 @@ fn now_playing_value(snap: &HubState) -> Value {
         "is_live": snap.is_live,
         "cut_seq": snap.cut_seq,
         "stream_url": snap.stream_url,
+        "flac_cut_seq": snap.flac_cut_seq,
+        "flac_stream_url": snap.flac_stream_url,
         "clients": snap.clients,
     })
 }
@@ -406,7 +408,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "tonearm_now_playing",
-            "description": "Current hub state: what is playing, whether it is live, and the MP3 stream URL.",
+            "description": "Current hub state: what is playing, whether it is live, and the /live.mp3 and /live.flac stream URLs (PCM captured from the playback sink, not a lossless Apple Music source).",
             "inputSchema": {
                 "type": "object",
                 "properties": {},
@@ -527,6 +529,8 @@ async fn tonearm_play(state: &AppState, args: &Value) -> ToolOutcome {
                     "is_live": resp.is_live,
                     "cut_seq": resp.cut_seq,
                     "stream_url": resp.stream_url,
+                    "flac_cut_seq": resp.flac_cut_seq,
+                    "flac_stream_url": resp.flac_stream_url,
                 })),
                 is_error: false,
             }

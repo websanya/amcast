@@ -15,7 +15,8 @@ use tokio::sync::{Mutex, MutexGuard};
 use tokio::task::JoinHandle;
 
 use crate::audio::{
-    CaptureHandle, Mp3Bus, ensure_pulse_sink, set_monitor_mute, start_capture, unload_pulse_module,
+    CaptureHandle, FlacBus, Mp3Bus, ensure_pulse_sink, set_monitor_mute, start_capture,
+    unload_pulse_module,
 };
 use crate::cdp::CdpClient;
 
@@ -51,6 +52,7 @@ pub struct ChromeSupervisor {
     cfg: SupervisorConfig,
     cdp: CdpClient,
     bus: Arc<Mp3Bus>,
+    flac_bus: Arc<FlacBus>,
     state: Mutex<RuntimeState>,
     /// Last known session health; not ready until a session check ran.
     session_health: Arc<std::sync::RwLock<crate::session::SessionHealth>>,
@@ -76,6 +78,7 @@ impl ChromeSupervisor {
             cfg,
             cdp,
             bus: Mp3Bus::new(),
+            flac_bus: FlacBus::new(),
             state: Mutex::new(RuntimeState::default()),
             session_health: Arc::new(std::sync::RwLock::new(
                 crate::session::SessionHealth::default(),
@@ -86,6 +89,11 @@ impl ChromeSupervisor {
     /// The MP3 bus stream clients; it outlives individual Chrome restarts.
     pub fn bus(&self) -> &Arc<Mp3Bus> {
         &self.bus
+    }
+
+    /// The FLAC bus stream clients; it outlives individual Chrome restarts.
+    pub fn flac_bus(&self) -> &Arc<FlacBus> {
+        &self.flac_bus
     }
 
     pub fn cdp(&self) -> &CdpClient {
@@ -142,6 +150,33 @@ impl ChromeSupervisor {
         if capture_alive && chrome_alive {
             return Ok(());
         }
+        // Restart capture-only only when we already had a capture handle
+        // (warm pipeline). Cold start with an external Chrome still on CDP
+        // (`capture` is None) must run `start_locked` for ensure_tab + session.
+        if chrome_alive && let Some(mut capture) = state.capture.take() {
+            tracing::warn!("capture died, restarting capture only");
+            capture.stop().await;
+            self.flac_bus.clear_header();
+            self.flac_bus.close_streams();
+            let sink = self.cfg.sink.clone();
+            match tokio::task::spawn_blocking(move || ensure_pulse_sink(&sink))
+                .await
+                .context("pulse sink check")??
+            {
+                None => {
+                    self.bus.mark_cut();
+                    state.capture = Some(start_capture(
+                        &self.cfg.sink,
+                        self.cfg.bitrate_kbps,
+                        self.bus.clone(),
+                        self.flac_bus.clone(),
+                    )?);
+                    return Ok(());
+                }
+                // Sink was recreated: Chrome needs a full restart too.
+                Some(module) => state.pulse_module = Some(module),
+            }
+        }
         if state.capture.is_some() || state.chrome.is_some() {
             tracing::warn!(
                 "pipeline unhealthy (chrome_alive={chrome_alive}, capture_alive={capture_alive}), restarting"
@@ -178,7 +213,12 @@ impl ChromeSupervisor {
             bail!("chrome DevTools endpoint did not come up within 20s");
         }
         // 4. MP3 capture from the sink monitor into the bus.
-        let capture = start_capture(&self.cfg.sink, self.cfg.bitrate_kbps, self.bus.clone())?;
+        let capture = start_capture(
+            &self.cfg.sink,
+            self.cfg.bitrate_kbps,
+            self.bus.clone(),
+            self.flac_bus.clone(),
+        )?;
         state.capture = Some(capture);
         // 5. Music tab: pin the persisted storefront when the start URL is
         //    storefront-agnostic, then inject the runtime and check the session.
@@ -223,6 +263,8 @@ impl ChromeSupervisor {
         if let Some(mut capture) = state.capture.take() {
             capture.stop().await;
         }
+        self.flac_bus.clear_header();
+        self.flac_bus.close_streams();
         if let Some(chrome) = state.chrome.take() {
             stop_chrome(chrome).await;
         }
@@ -237,6 +279,7 @@ impl ChromeSupervisor {
         let mut state = self.state.lock().await;
         self.teardown_locked(&mut state).await;
         self.bus.close_streams();
+        self.flac_bus.close_streams();
         tracing::info!("tonearm pipeline shut down");
     }
 
@@ -263,12 +306,15 @@ impl ChromeSupervisor {
     async fn restart_chrome(&self) {
         // Mark a discontinuity so reconnecting clients resync at the cut.
         self.bus.mark_cut();
+        self.flac_bus.mark_cut();
         let _ = set_monitor_mute(&self.cfg.sink, true);
         {
             let mut state = self.state.lock().await;
             if let Some(mut capture) = state.capture.take() {
                 capture.stop().await;
             }
+            self.flac_bus.clear_header();
+            self.flac_bus.close_streams();
             if let Some(chrome) = state.chrome.take() {
                 stop_chrome(chrome).await;
             }

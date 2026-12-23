@@ -3,6 +3,7 @@
 
 use std::convert::Infallible;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Json;
 use axum::Router;
@@ -42,6 +43,7 @@ pub fn router(service: Arc<MusicKitService>) -> Router {
         // Observability + audio.
         .route("/metrics", get(metrics))
         .route("/live.mp3", get(live_mp3).head(live_mp3_head))
+        .route("/live.flac", get(live_flac).head(live_flac_head))
         // quasar-bridge aliases.
         .route("/state", get(state_json))
         .route("/play", post(play))
@@ -110,7 +112,7 @@ async fn require_auth(State(state): State<AppState>, request: Request, next: Nex
 
     let bearer = extract_bearer(request.headers().get(header::AUTHORIZATION));
 
-    if path == "/live.mp3" {
+    if path == "/live.mp3" || path == "/live.flac" {
         let query_tok = request
             .uri()
             .query()
@@ -240,7 +242,7 @@ async fn readyz(State(state): State<AppState>) -> Response {
 async fn metrics(State(state): State<AppState>) -> Response {
     let snap = state.snapshot_state();
     let body = format!(
-        "# HELP tonearm_active_clients Number of HTTP stream clients attached to /live.mp3.\n\
+        "# HELP tonearm_active_clients Number of HTTP stream clients attached to /live.mp3 and /live.flac.\n\
          # TYPE tonearm_active_clients gauge\n\
          tonearm_active_clients {clients}\n\
          # HELP tonearm_stream_seq Sequence of the most recent stream cut.\n\
@@ -248,10 +250,16 @@ async fn metrics(State(state): State<AppState>) -> Response {
          tonearm_stream_seq {cut}\n\
          # HELP tonearm_playing 1 while the hub reports playback active.\n\
          # TYPE tonearm_playing gauge\n\
-         tonearm_playing {playing}\n",
+         tonearm_playing {playing}\n\
+         # HELP tonearm_stream_clients Active stream clients per audio format.\n\
+         # TYPE tonearm_stream_clients gauge\n\
+         tonearm_stream_clients{{format=\"mp3\"}} {mp3_clients}\n\
+         tonearm_stream_clients{{format=\"flac\"}} {flac_clients}\n",
         clients = snap.clients,
         cut = snap.cut_seq,
         playing = u8::from(snap.playing),
+        mp3_clients = state.bus().active_clients(),
+        flac_clients = state.flac_bus().active_clients(),
     );
     let mut res = Response::new(Body::from(body));
     res.headers_mut().insert(
@@ -300,16 +308,22 @@ async fn live_mp3(State(state): State<AppState>, Query(q): Query<LiveQuery>) -> 
         // The guard owns the client count for as long as the task lives.
         let mut guard = bus.subscribe(from);
         let mut first = true;
-        while let Some(mut chunk) = guard.recv().await {
-            if first {
-                chunk = crate::audio::align_mp3_frame(chunk);
-                first = false;
-                if chunk.is_empty() {
-                    continue;
+        loop {
+            tokio::select! {
+                () = tx.closed() => break,
+                maybe = guard.recv() => {
+                    let Some(mut chunk) = maybe else { break };
+                    if first {
+                        chunk = crate::audio::align_mp3_frame(chunk);
+                        first = false;
+                        if chunk.is_empty() {
+                            continue;
+                        }
+                    }
+                    if tx.send(Ok(chunk)).await.is_err() {
+                        break; // client went away
+                    }
                 }
-            }
-            if tx.send(Ok(chunk)).await.is_err() {
-                break; // client went away
             }
         }
     });
@@ -324,6 +338,78 @@ async fn live_mp3_head() -> Response {
     let mut res = Response::new(Body::empty());
     *res.status_mut() = StatusCode::OK;
     *res.headers_mut() = stream_headers();
+    res
+}
+
+fn flac_stream_headers() -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("audio/flac"));
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-cache, no-store"),
+    );
+    headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("none"));
+    headers.insert(
+        HeaderName::from_static("icy-name"),
+        HeaderValue::from_static("Apple Music"),
+    );
+    headers
+}
+
+async fn live_flac(State(state): State<AppState>, Query(q): Query<LiveQuery>) -> Response {
+    // A client attaching here is listening: undo a watchdog pause in the
+    // background instead of serving silence.
+    if state.snapshot_state().paused_by.as_deref() == Some("watchdog") {
+        let service = Arc::clone(&state);
+        tokio::spawn(async move {
+            service.resume().await;
+        });
+    }
+
+    let flac_bus = state.flac_bus().clone();
+    let from = q.from;
+    // Subscribe first so active_clients increments immediately and the
+    // idle watchdog cannot pause us while waiting for the stream header.
+    let mut guard = flac_bus.subscribe(from);
+    let Some(hdr) = flac_bus.wait_header(Duration::from_secs(5)).await else {
+        drop(guard);
+        let mut res = json_reply(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": "stream_not_ready"}),
+        );
+        res.headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from_static("2"));
+        return res;
+    };
+
+    let (tx, rx) = mpsc::channel::<Result<Bytes, Infallible>>(4);
+    tokio::spawn(async move {
+        if tx.send(Ok(hdr)).await.is_err() {
+            return; // client went away
+        }
+        loop {
+            tokio::select! {
+                () = tx.closed() => break,
+                maybe = guard.recv() => {
+                    let Some(chunk) = maybe else { break };
+                    if tx.send(Ok(chunk)).await.is_err() {
+                        break; // client went away
+                    }
+                }
+            }
+        }
+    });
+
+    let mut res = Response::new(Body::from_stream(ReceiverStream::new(rx)));
+    *res.status_mut() = StatusCode::OK;
+    *res.headers_mut() = flac_stream_headers();
+    res
+}
+
+async fn live_flac_head() -> Response {
+    let mut res = Response::new(Body::empty());
+    *res.status_mut() = StatusCode::OK;
+    *res.headers_mut() = flac_stream_headers();
     res
 }
 
