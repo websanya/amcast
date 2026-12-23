@@ -45,18 +45,10 @@ const TOOL_NAMES: [&str; 7] = [
     "tonearm_now_playing",
 ];
 
-/// Categories accepted by `tonearm_browse`.
-const BROWSE_CATEGORIES: [&str; 9] = [
-    "mixes",
-    "stations",
-    "radio",
-    "replay",
-    "charts",
-    "history",
-    "moods",
-    "playlists",
-    "genres",
-];
+// Static categories accepted by `tonearm_browse` live in
+// `crate::refs::STATIC_BROWSE_CATEGORIES`; parametric categories
+// (`curator:<kind>:<id>`, `radio-show:<stationId>`, `episodes:<stationId>`)
+// are validated by `crate::refs::BrowseCategory::parse`.
 
 // ---------------------------------------------------------------- envelopes
 
@@ -376,10 +368,9 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "category": {
                         "type": "string",
-                        "enum": [
-                            "mixes", "stations", "radio", "replay",
-                            "charts", "history", "moods", "playlists", "genres"
-                        ]
+                        "description": "Browse category: static mixes|stations|radio|replay|charts|history|moods|playlists|genres, or parametric curator:<kind>:<id>, radio-show:<stationId>, episodes:<stationId>",
+                        "anyOf": [{"enum": crate::refs::STATIC_BROWSE_CATEGORIES},
+                            {"pattern": "^(curator:(apple-curators|curators):|radio-show:|episodes:)[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"}]
                     }
                 },
                 "required": ["category"],
@@ -624,10 +615,13 @@ async fn tonearm_browse(state: &AppState, args: &Value) -> ToolOutcome {
     let Some(category) = arg_str(args, "category") else {
         return tool_err("missing required argument: category");
     };
-    if !BROWSE_CATEGORIES.contains(&category.as_str()) {
-        return tool_err(format!("unknown category: {category}"));
-    }
-    match state.browse(&category).await {
+    // P2: static categories OR parametric curator/radio-show/episodes forms;
+    // fail-fast on unknown static categories too.
+    let canonical = match crate::refs::BrowseCategory::parse(&category) {
+        Ok(cat) => cat.canonical(),
+        Err(err) => return tool_err(format!("invalid category: {err}")),
+    };
+    match state.browse(&canonical).await {
         Ok(value) => tool_ok(value),
         Err(err) => tool_err(err.to_string()),
     }
@@ -784,6 +778,42 @@ mod tests {
     }
 
     #[test]
+    fn browse_category_validation_is_shared_contract() {
+        // Known static categories pass through; unknown statics fail fast.
+        for name in crate::refs::STATIC_BROWSE_CATEGORIES {
+            assert_eq!(
+                crate::refs::BrowseCategory::parse(name)
+                    .unwrap()
+                    .canonical(),
+                name
+            );
+        }
+        assert!(crate::refs::BrowseCategory::parse("bogus").is_err());
+        assert!(crate::refs::BrowseCategory::parse("radio-show").is_err());
+        // Parametric forms validate and round-trip.
+        assert_eq!(
+            crate::refs::BrowseCategory::parse("curator:apple-curators:1")
+                .unwrap()
+                .canonical(),
+            "curator:apple-curators:1"
+        );
+        assert_eq!(
+            crate::refs::BrowseCategory::parse("radio-show:ra.1")
+                .unwrap()
+                .canonical(),
+            "radio-show:ra.1"
+        );
+        assert_eq!(
+            crate::refs::BrowseCategory::parse("episodes:ra.1")
+                .unwrap()
+                .canonical(),
+            "episodes:ra.1"
+        );
+        assert!(crate::refs::BrowseCategory::parse("curator:musicians:1").is_err());
+        assert!(crate::refs::BrowseCategory::parse("radio-show:").is_err());
+    }
+
+    #[test]
     fn tools_list_exposes_seven_tools() {
         let tools = tool_definitions();
         let arr = tools.as_array().expect("tools array");
@@ -841,10 +871,10 @@ mod tests {
         let browse = find_tool(arr, "tonearm_browse").expect("browse");
         assert_eq!(browse["inputSchema"]["required"], json!(["category"]));
         assert_eq!(
-            browse["inputSchema"]["properties"]["category"]["enum"]
+            browse["inputSchema"]["properties"]["category"]["anyOf"][0]["enum"]
                 .as_array()
                 .map(Vec::len),
-            Some(BROWSE_CATEGORIES.len())
+            Some(crate::refs::STATIC_BROWSE_CATEGORIES.len())
         );
 
         let library = find_tool(arr, "tonearm_library").expect("library");

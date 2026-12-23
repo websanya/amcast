@@ -22,6 +22,7 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::{BroadcastStream, ReceiverStream};
 
 use crate::musickit::{ControlRequest, HubState, MusicKitService, PlayRequest, TonearmError};
+use crate::refs::BrowseCategory;
 
 /// Shared hub state: [`MusicKitService`] is already `Arc`-shaped internally.
 pub type AppState = Arc<MusicKitService>;
@@ -347,6 +348,14 @@ async fn control(State(state): State<AppState>, Json(req): Json<ControlRequest>)
 }
 
 async fn browse(State(state): State<AppState>, Path(category): Path<String>) -> Response {
+    // P2: explicit validation before the service layer; invalid parametric
+    // categories answer 400 instead of leaking into CDP.
+    if let Err(err) = BrowseCategory::parse(&category) {
+        return json_reply(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "bad_category", "message": err.to_string()}),
+        );
+    }
     match state.browse(&category).await {
         Ok(value) => json_reply(StatusCode::OK, value),
         Err(err) => error_response(&err),

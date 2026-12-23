@@ -52,6 +52,114 @@ pub enum SemanticRef {
     },
 }
 
+/// Static browse categories shared by REST and MCP.
+pub const STATIC_BROWSE_CATEGORIES: [&str; 9] = [
+    "mixes",
+    "stations",
+    "radio",
+    "replay",
+    "charts",
+    "history",
+    "moods",
+    "playlists",
+    "genres",
+];
+
+/// Parse a parametric browse category: `curator:<kind>:<id>`,
+/// `radio-show:<stationId>`, `episodes:<stationId>`. Static categories are
+/// passed through lowercased. Explicit validation, no undocumented endpoints.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BrowseCategory {
+    Static(String),
+    Curator { kind: String, id: String },
+    RadioShow { station: String },
+    Episodes { station: String },
+}
+
+impl BrowseCategory {
+    const MAX_ID_LEN: usize = 64;
+
+    fn valid_id(seg: &str) -> bool {
+        let s = seg.trim();
+        !s.is_empty()
+            && s.len() <= Self::MAX_ID_LEN
+            && s.as_bytes()[0].is_ascii_alphanumeric()
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, RefError> {
+        let s = raw.trim();
+        if s.is_empty() {
+            return Err(RefError::Empty);
+        }
+        if !s.contains(':') {
+            let lower = s.to_ascii_lowercase();
+            if !STATIC_BROWSE_CATEGORIES.contains(&lower.as_str()) {
+                return Err(RefError::InvalidFormat(format!(
+                    "unknown browse category: {lower}"
+                )));
+            }
+            return Ok(Self::Static(lower));
+        }
+        let parts: Vec<&str> = s.split(':').collect();
+        match parts[0].to_ascii_lowercase().as_str() {
+            "curator" => {
+                if parts.len() != 3 {
+                    return Err(RefError::InvalidFormat(format!(
+                        "curator category must be curator:<kind>:<id>: {s}"
+                    )));
+                }
+                let kind = parts[1].trim().to_ascii_lowercase();
+                if kind != "apple-curators" && kind != "curators" {
+                    return Err(RefError::InvalidFormat(format!(
+                        "unknown curator kind: {kind} (expected apple-curators or curators)"
+                    )));
+                }
+                if !Self::valid_id(parts[2]) {
+                    return Err(RefError::InvalidFormat(format!(
+                        "invalid curator id segment: {s}"
+                    )));
+                }
+                Ok(Self::Curator {
+                    kind,
+                    id: parts[2].trim().to_string(),
+                })
+            }
+            "radio-show" | "episodes" => {
+                if parts.len() != 2 {
+                    return Err(RefError::InvalidFormat(format!(
+                        "{} category must be {}:<stationId>",
+                        parts[0], parts[0]
+                    )));
+                }
+                if !Self::valid_id(parts[1]) {
+                    return Err(RefError::InvalidFormat(format!(
+                        "invalid {} station id segment: {s}",
+                        parts[0]
+                    )));
+                }
+                let station = parts[1].trim().to_string();
+                if parts[0].eq_ignore_ascii_case("radio-show") {
+                    Ok(Self::RadioShow { station })
+                } else {
+                    Ok(Self::Episodes { station })
+                }
+            }
+            other => Err(RefError::UnknownPrefix(other.to_string())),
+        }
+    }
+
+    pub fn canonical(&self) -> String {
+        match self {
+            Self::Static(name) => name.clone(),
+            Self::Curator { kind, id } => format!("curator:{kind}:{id}"),
+            Self::RadioShow { station } => format!("radio-show:{station}"),
+            Self::Episodes { station } => format!("episodes:{station}"),
+        }
+    }
+}
+
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum RefError {
     #[error("empty semantic ref")]
@@ -408,5 +516,77 @@ mod tests {
                 id: "1".to_string(),
             }
         );
+    }
+
+    // ------------------------------------------------------- P2: browse cats
+
+    #[test]
+    fn browse_category_parses_static_and_parametric() {
+        assert_eq!(
+            BrowseCategory::parse("mixes").unwrap(),
+            BrowseCategory::Static("mixes".to_string())
+        );
+        assert_eq!(BrowseCategory::parse("Radio").unwrap().canonical(), "radio");
+        assert_eq!(
+            BrowseCategory::parse("curator:apple-curators:359142").unwrap(),
+            BrowseCategory::Curator {
+                kind: "apple-curators".to_string(),
+                id: "359142".to_string(),
+            }
+        );
+        assert_eq!(
+            BrowseCategory::parse("curator:curators:abc.123")
+                .unwrap()
+                .canonical(),
+            "curator:curators:abc.123"
+        );
+        assert_eq!(
+            BrowseCategory::parse("radio-show:ra.99").unwrap(),
+            BrowseCategory::RadioShow {
+                station: "ra.99".to_string()
+            }
+        );
+        assert_eq!(
+            BrowseCategory::parse("episodes:RA.42").unwrap().canonical(),
+            "episodes:RA.42"
+        );
+    }
+
+    #[test]
+    fn browse_category_rejects_invalid_shapes() {
+        // Empty.
+        assert!(BrowseCategory::parse("").is_err());
+        assert!(BrowseCategory::parse("   ").is_err());
+        // Wrong curator kind.
+        assert!(BrowseCategory::parse("curator:musicians:1").is_err());
+        // Missing/extra segments.
+        assert!(BrowseCategory::parse("curator:apple-curators").is_err());
+        assert!(BrowseCategory::parse("curator:apple-curators:1:2").is_err());
+        assert!(BrowseCategory::parse("radio-show").is_err());
+        assert!(BrowseCategory::parse("bogus").is_err());
+        assert!(BrowseCategory::parse("radio-show:").is_err());
+        assert!(BrowseCategory::parse("radio-show:a:b").is_err());
+        assert!(BrowseCategory::parse("episodes:").is_err());
+        // Path traversal / unsafe segments.
+        assert!(BrowseCategory::parse("curator:curators:../etc").is_err());
+        assert!(BrowseCategory::parse("episodes:..%2f").is_err());
+        // Oversized id.
+        let long_id = "a".repeat(65);
+        assert!(BrowseCategory::parse(&format!("radio-show:{long_id}")).is_err());
+        // Unknown prefix.
+        assert!(BrowseCategory::parse("bogus:1").is_err());
+    }
+
+    #[test]
+    fn browse_category_curator_is_directory_not_playable() {
+        // Curator refs stay directory-only: the semantic-ref player path must
+        // never accept them as a playable catalog resource.
+        let cat = BrowseCategory::parse("curator:apple-curators:1").unwrap();
+        assert_eq!(cat.canonical(), "curator:apple-curators:1");
+        assert!(SemanticRef::parse("curator:apple-curators:1").is_err());
+        // Episodes normalize to catalog:station refs downstream; the category
+        // itself round-trips.
+        let ep = BrowseCategory::parse("episodes:ra.7").unwrap();
+        assert_eq!(ep.canonical(), "episodes:ra.7");
     }
 }

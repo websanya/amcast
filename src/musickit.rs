@@ -632,7 +632,13 @@ impl MusicKitService {
     // -------------------------------------------------------- media queries
 
     pub async fn browse(&self, category: &str) -> Result<Value, TonearmError> {
-        let cat = serde_json::to_string(category).unwrap_or_else(|_| "\"\"".to_string());
+        // P2: parametric categories (curator:<kind>:<id>, radio-show:<id>,
+        // episodes:<id>) are validated here so the CDP eval only ever sees a
+        // canonical, explicitly-validated category string.
+        let canonical = crate::refs::BrowseCategory::parse(category)
+            .map_err(|e| TonearmError::BadRef(e.to_string()))?
+            .canonical();
+        let cat = serde_json::to_string(&canonical).unwrap_or_else(|_| "\"\"".to_string());
         self.eval(
             &format!("window.__tonearm.browse({cat})"),
             Duration::from_secs(20),

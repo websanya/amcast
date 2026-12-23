@@ -77,6 +77,11 @@
     return parts.length ? '?' + parts.join('&') : '';
   }
 
+  /** Safe single path segment: Apple ids are alphanumeric with ._- dots. */
+  function safePathSeg(seg) {
+    return /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(String(seg || ''));
+  }
+
   // ---------------------------------------------------------------------------
   // TTL cache
   // ---------------------------------------------------------------------------
@@ -713,6 +718,174 @@
   }
 
   // ---------------------------------------------------------------------------
+  // P2: curator & radio-show directory (read-only discovery)
+  //
+  // Parametric browse categories (validated by Rust BrowseCategory before the
+  // CDP eval):
+  //   curator:<kind>:<id>    kind = apple-curators | curators -> the curator's
+  //                         playlists via the documented
+  //                         /v1/catalog/<sf>/<kind>/<id>/playlists endpoint.
+  //                         Curators are directories, never playable.
+  //   radio-show:<id>       the station id carrying the show; resolves the
+  //                         show via /v1/catalog/<sf>/stations/<id>/radio-show
+  //                         (an apple-curators resource, kind Show) and
+  //                         verifies every returned id with a radio-show
+  //                         lookup before emitting refs.
+  //   episodes:<id>         show name -> /v1/search types=stations (bounded
+  //                         candidates) -> radio-show id verification per
+  //                         candidate station. Episodes are stations; refs are
+  //                         catalog:station:<id> for normal playback. No
+  //                         documented full-archive endpoint exists, so the
+  //                         response is explicitly marked partial.
+  // ---------------------------------------------------------------------------
+
+  const CURATOR_KINDS = ['apple-curators', 'curators'];
+  const CURATOR_LIMIT = 10;   // hard limit, no cursor pagination
+  const EPISODE_CANDIDATES = 10; // bounded /v1/search stations candidates
+  const EPISODE_VERIFY = 5;      // bounded radio-show verification requests
+
+  function parseParametricCategory(raw) {
+    const s = String(raw || '').trim();
+    if (!s) return { ok: false, error: 'empty_category' };
+    if (!s.includes(':')) return { ok: true, static: s.toLowerCase() };
+    const parts = s.split(':');
+    const head = String(parts[0] || '').toLowerCase();
+    if (head === 'curator') {
+      if (parts.length !== 3) return { ok: false, error: 'curator category must be curator:<kind>:<id>' };
+      const kind = String(parts[1] || '').toLowerCase();
+      const id = String(parts[2] || '').trim();
+      if (!CURATOR_KINDS.includes(kind)) {
+        return { ok: false, error: 'unknown curator kind: ' + kind + ' (expected apple-curators or curators)' };
+      }
+      if (!safePathSeg(id)) return { ok: false, error: 'invalid curator id segment' };
+      return { ok: true, parametric: 'curator', kind, id };
+    }
+    if (head === 'radio-show' || head === 'episodes') {
+      if (parts.length !== 2) {
+        return { ok: false, error: head + ' category must be ' + head + ':<stationId>' };
+      }
+      const id = String(parts[1] || '').trim();
+      if (!safePathSeg(id)) return { ok: false, error: 'invalid ' + head + ' station id segment' };
+      return { ok: true, parametric: head, id };
+    }
+    return { ok: false, error: 'unknown_category: ' + s };
+  }
+
+  /** GET a documented relationship path; network/API errors are never masked
+   *  (they propagate to browse()'s catch -> err(e)). */
+  async function fetchRelationship(path, extraParams) {
+    const j = await apiFetch(path + qstr({ l: storefrontLang(true), ...(extraParams || {}) }));
+    const rows = Array.isArray(j && j.data) ? j.data : [];
+    return { rows: rows.filter(Boolean), next: (j && j.next) || null };
+  }
+
+  /** fetchRelationship, but a 404 from the relationship means "empty". */
+  async function fetchRelationshipOrEmpty(path, extraParams) {
+    try {
+      return await fetchRelationship(path, extraParams);
+    } catch (e) {
+      if (e && e.status === 404) return { rows: [], next: null };
+      throw e;
+    }
+  }
+
+  async function browseCuratorDirectory(kind, id) {
+    const category = 'curator:' + kind + ':' + id;
+    const { rows, next } = await fetchRelationship(
+      '/v1/catalog/' + storefrontId() + '/' + kind + '/' + encodeURIComponent(id) + '/playlists',
+      { limit: CURATOR_LIMIT });
+    const items = rows.map((r) => {
+      const a = r.attributes || {};
+      // Playlists are the playable surface of a curator directory; the
+      // curator itself is never playable.
+      return { ref: 'catalog:playlist:' + String(r.id || ''), id: String(r.id || ''), name: a.name || null, type: 'playlist' };
+    });
+    return { ok: true, category, kind, id, items, limit: CURATOR_LIMIT, partial: Boolean(next) };
+  }
+
+  async function browseRadioShow(stationId) {
+    const category = 'radio-show:' + stationId;
+    const { rows } = await fetchRelationshipOrEmpty('/v1/catalog/' + storefrontId() + '/stations/' + encodeURIComponent(stationId) + '/radio-show');
+    const shows = [];
+    for (const r of rows) {
+      const t = String(r.type || '').toLowerCase();
+      const a = r.attributes || {};
+      if (t === 'apple-curators' || String(a.curatorKind || a.kind || '').toLowerCase() === 'show') {
+        shows.push({
+          ref: null,
+          browseRef: 'curator:apple-curators:' + String(r.id || ''),
+          episodesRef: 'episodes:' + stationId,
+          type: 'apple-curators',
+          id: String(r.id || ''),
+          name: a.name || null,
+          kind: String(a.curatorKind || a.kind || 'Show'),
+        });
+      }
+    }
+    return { ok: true, category, station: stationId, shows, items: shows };
+  }
+
+  async function browseEpisodes(showStationId) {
+    const category = 'episodes:' + showStationId;
+    // 1) Resolve the show name from the documented radio-show relationship.
+    const { rows: showRows } = await fetchRelationshipOrEmpty('/v1/catalog/' + storefrontId() + '/stations/' + encodeURIComponent(showStationId) + '/radio-show');
+    const show = showRows.find((r) => {
+      const t = String(r.type || '').toLowerCase();
+      const a = r.attributes || {};
+      return t === 'apple-curators' || String(a.curatorKind || a.kind || '').toLowerCase() === 'show';
+    });
+    if (!show) return { ok: true, category, station: showStationId, show: null, items: [], partial: true, note: 'no radio show on this station' };
+    const showName = String((show.attributes && show.attributes.name) || '').trim();
+    if (!showName) return { ok: true, category, station: showStationId, show: { id: String(show.id || ''), name: null }, items: [], partial: true, note: 'show name unavailable; episode search skipped' };
+
+    // 2) Bounded candidate search: episodes are represented by stations.
+    const sj = await apiFetch('/v1/catalog/' + storefrontId() + '/search' +
+      qstr({ term: showName, types: 'stations', l: storefrontLang(true), limit: EPISODE_CANDIDATES }));
+    const candRows = ((sj && sj.results && sj.results.stations && sj.results.stations.data) || []).filter(Boolean);
+
+    // 3) Collect up to EPISODE_VERIFY unique candidates, then verify them in
+    //    parallel: 404 drops the candidate, auth/rate-limit errors propagate,
+    //    any other error is counted and drops the candidate.
+    const candidates = [];
+    const seen = new Set();
+    let truncated = false;
+    for (const r of candRows) {
+      const cid = String(r.id || '');
+      if (!cid || seen.has(cid)) continue;
+      seen.add(cid);
+      if (candidates.length >= EPISODE_VERIFY) { truncated = true; break; }
+      candidates.push(r);
+    }
+    let verifyErrors = 0;
+    const results = await Promise.all(candidates.map(async (r) => {
+      const cid = String(r.id || '');
+      try {
+        const vr = await fetchRelationship('/v1/catalog/' + storefrontId() + '/stations/' + encodeURIComponent(cid) + '/radio-show');
+        return vr.rows.some((x) => String(x.id || '') === String(show.id || ''));
+      } catch (e) {
+        if (e && e.status === 404) return null;
+        if (e && (e.status === 401 || e.status === 403 || e.status === 429)) throw e;
+        verifyErrors += 1;
+        return null;
+      }
+    }));
+    const items = [];
+    candidates.forEach((r, i) => {
+      if (!results[i]) return;
+      const a = r.attributes || {};
+      // Episodes play through the normal station path.
+      items.push({ ref: 'catalog:station:' + String(r.id || ''), id: String(r.id || ''), name: a.name || showName, type: 'station', showId: String(show.id || '') });
+    });
+    return { ok: true, category, station: showStationId, show: { id: String(show.id || ''), name: showName }, items, partial: true, truncated, verifyErrors, note: 'search-verified episodes only; no documented full-archive endpoint' };
+  }
+
+  async function browseParametric(parsed) {
+    if (parsed.parametric === 'curator') return await browseCuratorDirectory(parsed.kind, parsed.id);
+    if (parsed.parametric === 'radio-show') return await browseRadioShow(parsed.id);
+    return await browseEpisodes(parsed.id);
+  }
+
+  // ---------------------------------------------------------------------------
   // Genre directory (EN + local names by Apple Genre ID)
   // ---------------------------------------------------------------------------
 
@@ -857,7 +1030,10 @@
   async function browse(category) {
     try {
       await ensureStorefrontInfo();
-      const cat = String(category || '').toLowerCase();
+      const parsed = parseParametricCategory(category);
+      if (!parsed.ok) return { ok: false, error: parsed.error };
+      if (parsed.parametric) return await browseParametric(parsed);
+      const cat = parsed.static;
       switch (cat) {
         case 'mixes': return await browseMixes();
         case 'stations': return await browseStations();
@@ -2330,8 +2506,10 @@
         const sing = PLURAL_TO_SING[type] || type;
         for (const r of rows) {
           const a = (r && r.attributes) || {};
+          const directory = CURATOR_KINDS.includes(type);
           out.push({
-            ref: 'catalog:' + sing + ':' + String(r.id || ''),
+            ref: directory ? null : 'catalog:' + sing + ':' + String(r.id || ''),
+            ...(directory ? { browseRef: 'curator:' + type + ':' + String(r.id || ''), kind: a.curatorKind || a.kind || null } : {}),
             type: sing,
             id: String(r.id || ''),
             name: a.name || null,
