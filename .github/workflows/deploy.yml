@@ -217,32 +217,23 @@ jobs:
           )
           bin="$RUNNER_TEMP/release/tonearm-x86_64-unknown-linux-gnu"
 
-          remote_tmp="$(ssh "${ssh_opts[@]}" -p "$port" "$target" 'mktemp /tmp/tonearm.XXXXXX')"
-          if [[ ! "$remote_tmp" =~ ^/tmp/tonearm\.[A-Za-z0-9]+$ ]]; then
-            echo "::error::mktemp on the VPS returned an unexpected path: '$remote_tmp'" >&2
-            exit 1
-          fi
-
-          if ! scp "${ssh_opts[@]}" -P "$port" "$bin" "$target:$remote_tmp"; then
+          if ! scp "${ssh_opts[@]}" -P "$port" "$bin" "$target:tonearm.upload"; then
             # shellcheck disable=SC2029
-            ssh "${ssh_opts[@]}" -p "$port" "$target" "rm -f -- '$remote_tmp'" || true
+            ssh "${ssh_opts[@]}" -p "$port" "$target" 'rm -f -- "$HOME/tonearm.upload"' || true
             exit 1
           fi
 
-          remote_cmd="bash -s -- $(printf '%q' "$remote_tmp") $(printf '%q' "$EXPECTED_SHA256") $(printf '%q' "$HEALTH_BASE_URL") $(printf '%q' "$RELEASE_TAG")"
+          remote_cmd="bash -s -- $(printf '%q' "$EXPECTED_SHA256") $(printf '%q' "$HEALTH_BASE_URL") $(printf '%q' "$RELEASE_TAG")"
           # shellcheck disable=SC2029
           ssh "${ssh_opts[@]}" -p "$port" "$target" "$remote_cmd" <<'REMOTE'
           set -euo pipefail
 
-          remote_tmp="$1"
-          expected_sha256="$2"
-          health_base_url="$3"
-          release_tag="$4"
+          remote_tmp="$HOME/tonearm.upload"
+          expected_sha256="$1"
+          health_base_url="$2"
+          release_tag="$3"
 
-          stage_bin="/usr/local/bin/.tonearm.stage.$$"
-          prev_stage="/usr/local/bin/.tonearm.prev.$$"
-          rb_stage="/usr/local/bin/.tonearm.rb.$$"
-          trap 'rm -f -- "$remote_tmp" || true; sudo -n rm -f -- "$stage_bin" "$prev_stage" "$rb_stage" || true' EXIT
+          trap 'rm -f -- "$remote_tmp" || true; sudo -n /usr/bin/rm -f -- /usr/local/bin/.tonearm.stage /usr/local/bin/.tonearm.prev.stage /usr/local/bin/.tonearm.rb.stage || true' EXIT
 
           # 1) Verify the uploaded binary before touching anything.
           actual="$(sha256sum "$remote_tmp" | cut -d' ' -f1)"
@@ -273,11 +264,11 @@ jobs:
               prev_healthy=1
             fi
             if [ "$prev_healthy" -eq 1 ] || [ ! -e /usr/local/bin/tonearm.prev ]; then
-              if sudo -n install -m 0755 /usr/local/bin/tonearm "$prev_stage" &&
-                 sudo -n mv -f "$prev_stage" /usr/local/bin/tonearm.prev; then
+              if sudo -n /usr/bin/install -m 0755 /usr/local/bin/tonearm /usr/local/bin/.tonearm.prev.stage &&
+                 sudo -n /usr/bin/mv -f /usr/local/bin/.tonearm.prev.stage /usr/local/bin/tonearm.prev; then
                 echo "backed up previous binary to /usr/local/bin/tonearm.prev"
               else
-                sudo -n rm -f -- "$prev_stage" || true
+                sudo -n /usr/bin/rm -f -- /usr/local/bin/.tonearm.prev.stage || true
                 echo "failed to back up /usr/local/bin/tonearm to /usr/local/bin/tonearm.prev" >&2
                 exit 1
               fi
@@ -285,12 +276,12 @@ jobs:
           fi
 
           # 4) Atomic swap on the same directory/filesystem: stage, then mv.
-          sudo -n install -m 0755 "$remote_tmp" "$stage_bin"
-          sudo -n mv -f "$stage_bin" /usr/local/bin/tonearm
+          sudo -n /usr/bin/install -m 0755 /home/gha-station-deploy/tonearm.upload /usr/local/bin/.tonearm.stage
+          sudo -n /usr/bin/mv -f /usr/local/bin/.tonearm.stage /usr/local/bin/tonearm
 
           # 5) Restart; a failed restart must trigger rollback (set -e must not skip it).
           restart_ok=0
-          if ! sudo -n systemctl restart tonearm.service; then
+          if ! sudo -n /usr/bin/systemctl restart tonearm.service; then
             restart_ok=0
           else
             restart_ok=1
@@ -329,12 +320,12 @@ jobs:
           # of .prev via staging, then re-poll /healthz.
           if [ "$deploy_ok" -ne 1 ]; then
             echo "deploy failed for $release_tag (restart_ok=$restart_ok)" >&2
-            sudo -n systemctl show -p ActiveState,SubState,Result,ExecMainStatus,ExecMainCode tonearm.service >&2 || true
+            sudo -n /usr/bin/systemctl show -p ActiveState,SubState,Result,ExecMainStatus,ExecMainCode tonearm.service >&2 || true
 
             if [ -e /usr/local/bin/tonearm.prev ]; then
-              if sudo -n install -m 0755 /usr/local/bin/tonearm.prev "$rb_stage" &&
-                 sudo -n mv -f "$rb_stage" /usr/local/bin/tonearm; then
-                sudo -n systemctl restart tonearm.service || true
+              if sudo -n /usr/bin/install -m 0755 /usr/local/bin/tonearm.prev /usr/local/bin/.tonearm.rb.stage &&
+                 sudo -n /usr/bin/mv -f /usr/local/bin/.tonearm.rb.stage /usr/local/bin/tonearm; then
+                sudo -n /usr/bin/systemctl restart tonearm.service || true
                 echo "rolled back to /usr/local/bin/tonearm.prev" >&2
                 rb_ok=0
                 for ((attempt = 1; attempt <= 15; attempt++)); do
@@ -352,12 +343,12 @@ jobs:
                   echo "post-rollback /healthz: still failing" >&2
                 fi
               else
-                sudo -n rm -f -- "$rb_stage" || true
+                sudo -n /usr/bin/rm -f -- /usr/local/bin/.tonearm.rb.stage || true
                 echo "rollback staging failed; /usr/local/bin/tonearm left as-is" >&2
               fi
             elif [ "$had_prev" -eq 0 ]; then
-              sudo -n systemctl stop tonearm.service || true
-              sudo -n rm -f -- /usr/local/bin/tonearm || true
+              sudo -n /usr/bin/systemctl stop tonearm.service || true
+              sudo -n /usr/bin/rm -f -- /usr/local/bin/tonearm || true
               echo "first-time deploy failed; removed /usr/local/bin/tonearm" >&2
             else
               echo "no /usr/local/bin/tonearm.prev available for rollback" >&2
