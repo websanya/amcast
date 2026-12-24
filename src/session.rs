@@ -330,10 +330,13 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let dir = std::env::temp_dir().join(format!(
-            "tonearm-session-{tag}-{}-{nanos}",
-            std::process::id()
-        ));
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-tmp")
+            .join(format!(
+                "tonearm-session-{tag}-{}-{nanos}",
+                std::process::id()
+            ));
         std::fs::create_dir_all(&dir).expect("temp dir");
         dir
     }
