@@ -14,7 +14,9 @@ QUASAR_EXTERNAL_MEDIA_URL=http://10.66.66.1:18102/v1/voice
 QUASAR_EXTERNAL_MEDIA_TOKEN=your-strong-bearer-token
 ```
 
-3. Restart `quasar-bridge`. Voice commands such as «Включи в эпл мьюзик мой микс», «Включи мою станцию в Apple Music», «Следующий трек», «Поставь лайк», «Добавь в медиатеку», «Что дальше в очереди», and «Таймер сна на 30 минут» execute directly in ~100 ms without waiting for an LLM round-trip.
+3. Restart `quasar-bridge`. Voice commands such as «Включи в эпл мьюзик мой микс», «Включи мою станцию в Apple Music», «Включи радио джаз на эпл мьюзик», «Включи радио лоуфай на эпл мьюзик», «Следующий трек», «Поставь лайк», «Добавь в медиатеку», «Что дальше в очереди», and «Таймер сна на 30 минут» execute directly in ~100 ms without waiting for an LLM round-trip. Genre radio phrases route to `station:genre:<slug>` refs. The webhook also parses pt-BR play commands such as «apple music toca ...» and «toca ... no apple music».
+
+For FLAC-capable clients, an optional `/live.flac` endpoint serves a FLAC encoding of the captured 48 kHz 16-bit stereo PulseAudio sink PCM (the web MusicKit JS v3 source is still AAC 256 kbps, so it is not Apple Music Lossless ALAC or Dolby Atmos). Keep `/live.mp3` as the default for broad compatibility.
 
 ## Option 2: Stock `quasar-bridge` via `/mcp` (no fork)
 

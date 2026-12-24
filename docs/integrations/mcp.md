@@ -6,17 +6,17 @@
 
 | Tool | Purpose |
 |---|---|
-| `tonearm_play` | Start playback by semantic `ref` (`mix:essentials`, `station:personal`, `replay:2026`, `mood:focus`, etc.) or free-text `query` with optional `kind` and `shuffle`. Returns track metadata and `stream_url`. |
+| `tonearm_play` | Start playback by semantic `ref` (`mix:essentials`, `station:personal`, `station:genre:lo-fi`, `replay:2026`, `mood:focus`, etc.) or free-text `query` with optional `kind` and `shuffle`. Returns track metadata, `stream_url`, `flac_stream_url`, and `flac_cut_seq`. `/live.flac` encodes captured 48 kHz 16-bit stereo PulseAudio sink PCM as FLAC (web MusicKit JS v3 still decodes AAC 256 kbps, not ALAC or Dolby Atmos). |
 | `tonearm_control` | Run `pause`, `resume`, `stop`, `next`, `prev`, `seek0`, `seek`, `shuffle`, `repeat`, `autoplay`, or `sleep_timer`. |
 | `tonearm_rate` | Rate the current track (`love`, `dislike`, or `clear`). |
-| `tonearm_library` | Add the current track to the library (`library_add`), append to a playlist (`playlist_add`), or read/append to the queue (`queue_list`, `queue_add`). |
-| `tonearm_browse` | List available `mixes`, `stations`, `radio`, `replay`, `charts`, `history`, `moods`, or `playlists`. |
+| `tonearm_library` | Add the current track to the library (`library_add`), append to a playlist (`playlist_add`), or inspect and edit the live queue (`queue_list`, `queue_add` with `position` `next` or `later`, `queue_remove`, `queue_move`, `queue_clear` which clears the queue). `queue_remove` and `queue_move` accept an optional `expected_id` and return `409 Conflict` on mismatch. |
+| `tonearm_browse` | List the 9 static categories (`mixes`, `stations`, `radio`, `replay`, `charts`, `history`, `moods`, `playlists`, `genres`) plus parametric `curator:apple-curators:<id>`, `curator:curators:<id>`, `radio-show:<stationId>`, and `episodes:<stationId>`. |
 | `tonearm_search` | Search Apple Music catalog without interrupting current playback. |
-| `tonearm_now_playing` | Instant snapshot of current playback state, title, artist, and `stream_url`. |
+| `tonearm_now_playing` | Instant snapshot of current playback state, title, artist, `stream_url`, `flac_stream_url`, and `flac_cut_seq`. |
 
 ## Resource
 
-- `tonearm://now-playing`: JSON snapshot of the active track, player state, and stream URL.
+- `tonearm://now-playing` returns a JSON snapshot of the active track, player state, `stream_url` (`/live.mp3`), and `flac_stream_url` (`/live.flac`).
 
 ## Client configuration example
 

@@ -13,22 +13,24 @@
 
 ## Возможности
 
-- **Zero-copy MP3 ring-buffer (`/live.mp3`):** чистый старт трека по метке `cut_seq`, выравнивание по MPEG-фрейму, `Accept-Ranges: none`, RAII-счетчик активных клиентов.
-- **Полное покрытие Apple Music API v1 через канонические `semantic ref`:**
+- Zero-copy MP3 ring-buffer (`/live.mp3`) с чистым стартом трека по метке `cut_seq`, выравниванием по MPEG-фрейму, `Accept-Ranges: none` и RAII-счетчиком активных клиентов.
+- Поток `/live.flac` кодирует захваченный 48 кГц 16-бит стерео PCM из PulseAudio sink во FLAC, избегая второго lossy-кодирования (AAC в MP3). Веб-источник MusicKit JS v3 все равно отдает AAC 256 kbps, поэтому это не Apple Music Lossless (ALAC) и не Dolby Atmos.
+- Покрытие Apple Music API v1 через канонические `semantic ref`:
   - Еженедельные миксы: `mix:essentials`, `mix:new-music`, `mix:heavy-rotation`, `mix:get-up`, `mix:chill`, `mix:friends`
-  - Персональные и алгоритмические станции: `station:personal`, `station:discovery`, `station:artist:<name|id>`, `station:song:<name|id>`
+  - Персональные и алгоритмические станции (`station:personal`, `station:discovery`, `station:artist:<name|id>`, `station:song:<name|id>`, `station:genre:<slug>`)
   - Живое радио Apple Music: `radio:apple-music-1`, `radio:hits`, `radio:country`, `radio:club`, `radio:chill`, `radio:musica-uno`
   - Apple Music Replay: `replay:latest`, `replay:2024`, `replay:all-time`
   - Чарты, история и настроения: `chart:top100:global`, `chart:top100:country`, `chart:city:<name>`, `chart:genre:<name|id>`, `history:recent-tracks`, `history:heavy-rotation`, `history:recently-added`, `mood:workout|focus|sleep|party|road-trip|relax|kids`
   - Прямые ссылки и поиск: `catalog:<type>:<id>`, `library:<type>:<id>`, свободный поиск с `kind`, `shuffle` и версиями (`acoustic`, `live`, `remix`, `instrumental`)
-- **Управление плеером, очередью и медиатекой:** `POST /v1/play`, `POST /v1/control`, `GET/POST /v1/queue`, `POST /v1/rate`, `POST /v1/library/add`, `POST /v1/playlists/add`, `GET /v1/browse/{category}`, `GET /v1/search`, `GET /v1/state`, `GET /v1/events` (SSE), `/healthz`, `/readyz`, `/metrics`.
-- **Надежность и безопасность:** watchdog активных клиентов (автопауза через 20с при 0 слушателей и автовозобновление при подключении), ночной мягкий рестарт Chrome в 04:30, остановка дерева процессов через `killpg`, bind по умолчанию на `127.0.0.1`, fail-closed bearer-токен на не-loopback, защита от DNS-rebinding, права `0700` на профиль Chrome.
+- Управление плеером, очередью и медиатекой (`POST /v1/play`, `POST /v1/control`, `GET/POST /v1/queue`, `PATCH /v1/queue` с `op` `move`, `remove` или `clear` и опциональной проверкой `expectedId` с ответом `409 Conflict` при несовпадении, `DELETE /v1/queue/{index}`, `DELETE /v1/queue`, `POST /v1/rate`, `POST /v1/library/add`, `POST /v1/playlists/add`, `GET /v1/browse/{category}` с 9 статическими категориями `mixes`, `stations`, `radio`, `replay`, `charts`, `history`, `moods`, `playlists`, `genres` и параметрическими `curator:apple-curators:<id>`, `curator:curators:<id>`, `radio-show:<stationId>`, `episodes:<stationId>`, `GET /v1/search` с `browseRef` у curator-результатов, `GET /v1/state`, `GET /v1/events` SSE, `/healthz`, `/readyz`, `/metrics`, `/live.mp3`, `/live.flac`).
+- Быстрые голосовые команды (`POST /v1/voice`) со встроенными лексиконами `ru`, `en` и `pt` (`pt-BR`), фолдингом диакритики, переопределением лексиконов через `--lexicon-dir` / `TONEARM_LEXICON_DIR` и pt-BR командами воспроизведения вроде «apple music toca ...» и «toca ... no apple music».
+- Watchdog активных клиентов (автопауза через 20с при 0 слушателей и автовозобновление при подключении), ночной мягкий рестарт Chrome в 04:30, остановка дерева процессов через `killpg`, bind по умолчанию на `127.0.0.1`, fail-closed bearer-токен на не-loopback, выделенный read-only `TONEARM_STREAM_TOKEN` для `/live.mp3` и `/live.flac`, защита от DNS-rebinding, права `0700` на профиль Chrome, сохранение тегов storefront и языка в `<profile_dir>/tonearm-session.json` и ответ `503` на `/readyz` при `preview_only`, `not_authorized`, `storefront_unknown` или `storefront_mismatch` с автовосстановлением при полном воспроизведении.
 
 ## Ограничения
 
-- Веб-версия MusicKit JS v3 отдает **AAC 256 kbps** (перекодируется в 320 kbps MP3 для совместимости с плеерами); Lossless ALAC и Dolby Atmos в вебе недоступны.
-- Официальный `google-chrome-stable` с Widevine выпускается только под **Linux x86_64**.
-- Индивидуальная подписка Apple Music допускает 1 активный поток одновременно.
+- Веб-версия MusicKit JS v3 отдает AAC 256 kbps. Поток `/live.mp3` перекодирует этот захват в 320 kbps MP3 для совместимости с плеерами, а `/live.flac` кодирует тот же захваченный 48 кГц 16-бит стерео PCM из PulseAudio sink во FLAC, избегая второго lossy-кодирования (AAC в MP3). Веб-источник остается AAC 256 kbps, поэтому это не Apple Music Lossless (ALAC) и не Dolby Atmos.
+- Официальный `google-chrome-stable` с Widevine выпускается только под Linux x86_64.
+- Индивидуальная подписка Apple Music допускает 1 активный поток одновременно. При старте воспроизведения на телефоне watchdog замечает внешнюю остановку и закрывает `/live.mp3` и `/live.flac`.
 - Лицензия Google Chrome и Widevine запрещает распространять их бинарники в публичных Docker-образах: собирайте образ локально по приложенному `Dockerfile` или запускайте бинарник `tonearm` через `deploy/tonearm.service`.
 
 ## Интеграции и другие проекты

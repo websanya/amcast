@@ -15,8 +15,9 @@ SITE = ROOT / "site"
 CHANGELOG = ROOT / "CHANGELOG.md"
 
 REPO = "tonearm"
-VERSION = "0.2.1"
-RELEASE_DATE = "2026-12-22"
+VERSION = "0.3.0"
+RELEASE_DATE = "2026-12-24"
+PUBLISHED_DATE = "2026-12-19"
 ORIGIN = "https://websanya.github.io"
 BASE_URL = f"{ORIGIN}/{REPO}/"
 RU_URL = f"{ORIGIN}/{REPO}/ru/"
@@ -51,19 +52,22 @@ CONTENT = {
         "alt_url": RU_URL,
         "md_url": f"{BASE_URL}index.md",
         "og_image": f"{BASE_URL}og-image.png",
-        "og_alt": "tonearm headless Apple Music daemon with HTTP/MP3 stream, REST/SSE, MCP, and voice webhook",
+        "og_alt": "tonearm headless Apple Music daemon with /live.mp3 and /live.flac streams, REST/SSE, MCP, and voice webhook",
         "title": "tonearm | Headless Apple Music daemon in Rust (HTTP/MP3, REST, MCP)",
         "description": (
             "Headless Rust daemon running official MusicKit JS v3 in Chrome via CDP with "
-            "Icecast-compatible /live.mp3, semantic REST/SSE, built-in MCP server, and fast voice webhook."
+            "/live.mp3 and /live.flac streams, semantic REST/SSE, MCP, and voice webhook."
         ),
         "eyebrow": f"Rust · MusicKit JS v3 · MCP · v{VERSION}",
         "h1": "Headless Apple Music daemon for HTTP/MP3, REST, MCP, and smart speakers",
         "lead": (
             "tonearm is a standalone Rust daemon that runs official MusicKit JS v3 inside headless "
-            "Chrome via CDP, streams MPEG-aligned live MP3 over HTTP/Icecast (/live.mp3), and "
-            "exposes a language-agnostic REST/SSE API, a built-in /mcp server, and a ~100 ms "
-            "/v1/voice webhook for smart speakers, Home Assistant, Snapcast, MPD, and ESP32 receivers."
+            "Chrome via CDP, captures the 48 kHz 16-bit stereo PulseAudio sink PCM, and serves "
+            "/live.mp3 plus /live.flac over HTTP. The MP3 stream is Icecast-compatible, and the "
+            "native HTTP FLAC stream avoids a second lossy encode (AAC to MP3); web source stays "
+            "AAC 256 kbps. It exposes a language-agnostic REST/SSE API with queue "
+            "editing and parametric browse, a built-in /mcp server, and a ~100 ms /v1/voice webhook "
+            "for smart speakers, Home Assistant, Snapcast, MPD, and ESP32 receivers."
         ),
         "cta_gh": "View on GitHub",
         "cta_install": "Quick start",
@@ -89,26 +93,33 @@ CONTENT = {
                 "(flag --headless=new), with no Xvfb and no repacked Chrome or Widevine binaries.",
             ),
             (
-                "Icecast-compatible /live.mp3",
-                "Serves live MP3 at /live.mp3 with MPEG frame alignment, monotonic cut_seq, and "
-                "Accept-Ranges none, so MPD, VLC, Snapcast, and speakers play it as a plain stream.",
+                "Icecast-compatible /live.mp3 and native HTTP FLAC /live.flac",
+                "Captures the 48 kHz 16-bit stereo PulseAudio sink PCM and serves /live.mp3 with "
+                "MPEG frame alignment and monotonic cut_seq, plus native HTTP FLAC at /live.flac "
+                "under the same TONEARM_STREAM_TOKEN to avoid a second lossy encode (AAC to MP3). "
+                "MusicKit JS v3 still decodes AAC 256 kbps.",
             ),
             (
-                "Semantic refs REST API",
+                "Semantic refs, queue editing, and REST API",
                 "Targets are semantic refs such as mix:*, station:*, radio:*, replay:*, chart:*, "
-                "history:*, mood:*, catalog:*, and library:*, with no language binding, so one "
-                "client config works in any locale.",
+                "history:*, mood:*, catalog:*, and library:* with no language binding. "
+                "PATCH /v1/queue edits the queue with an optional expectedId 409 guard, plus "
+                "DELETE /v1/queue clears it. Curator, radio-show, and episodes are "
+                "parametric browse categories, and facet search ships built-in RU, EN, and PT "
+                "lexicons with custom overrides via --lexicon-dir.",
             ),
             (
                 "Built-in /mcp and /v1/voice",
-                "Streamable HTTP MCP server (/mcp with 7 tools and tonearm://now-playing) for AI "
-                "agents, plus a ~100 ms /v1/voice webhook for thin smart-speaker clients without "
-                "LLM round-trips.",
+                "Streamable HTTP MCP server (/mcp with queue_move, queue_remove, queue_clear, "
+                "parametric browse, and tonearm://now-playing), plus a ~100 ms /v1/voice webhook "
+                "with genre radio voice routing and pt-BR voice commands.",
             ),
             (
                 "Observability",
-                "/healthz and /readyz probes, Prometheus metrics on /metrics, and a nightly "
-                "soft Chrome restart keep long sessions healthy without host reboots.",
+                "/healthz and /readyz probes, tonearm_stream_clients{format=\"mp3\"|\"flac\"} "
+                "Prometheus metrics on /metrics, and a nightly soft Chrome restart keep long "
+                "sessions healthy. /readyz returns 503 when the session is preview-only, "
+                "unauthorized, or on the wrong storefront.",
             ),
             (
                 "Fail-closed security",
@@ -121,9 +132,9 @@ CONTENT = {
         "compare_headers": ["tonearm", "AirPlay", "Music Assistant"],
         "compare_rows": [
             ("Headless Linux / no iPhone", "Yes", "No, needs iOS or macOS", "Depends on provider"),
-            ("Stream for any player", "HTTP/MP3 /live.mp3", "AirPlay receivers only", "MA internal stack"),
+            ("Stream for any player", "/live.mp3 and /live.flac", "AirPlay receivers only", "MA internal stack"),
             ("Semantic refs and REST/SSE", "Yes, mix:*, station:*, replay:*", "No", "Internal API"),
-            ("Quality and latency", "Lossy MP3, a few seconds", "ALAC/AAC", "Depends on source"),
+            ("Quality and latency", "MP3 320 kbps or FLAC of sink PCM (web AAC 256 kbps), a few seconds", "ALAC/AAC", "Depends on source"),
         ],
         "sec_install": "Quick start",
         "install_cmd": (
@@ -146,8 +157,10 @@ CONTENT = {
             ),
             (
                 "What audio quality and latency do I get?",
-                "A lossy MP3 stream after a second encode, with a few seconds of buffer delay. "
-                "No Lossless and no Atmos, because the browser playback path re-encodes the audio.",
+                "/live.mp3 gives MP3 320 kbps, and /live.flac encodes the captured 48 kHz 16-bit "
+                "stereo PulseAudio sink PCM as FLAC to avoid a second lossy encode (AAC to MP3). Buffer "
+                "delay is a few seconds, and there is still no ALAC or Atmos because MusicKit JS v3 "
+                "decodes AAC 256 kbps.",
             ),
             (
                 "Why is there no prebuilt image in GHCR?",
@@ -166,10 +179,14 @@ CONTENT = {
         "footer_license": "Apache-2.0",
         "feature_list": [
             "Headless Chrome with official MusicKit JS v3 driven via CDP",
-            "Icecast-compatible /live.mp3 with MPEG frame alignment and cut_seq",
+            "Icecast-compatible /live.mp3 and native HTTP FLAC /live.flac (48 kHz 16-bit stereo sink PCM)",
             "Semantic refs (mix, station, radio, replay, chart, history, mood, catalog, library) with no language binding",
+            "Parametric browse for curators, radio shows, and episodes",
+            "Queue editing via PATCH /v1/queue with optional expectedId 409 guard, plus DELETE /v1/queue",
+            "RU, EN, and PT facet search with built-in lexicons and custom overrides via --lexicon-dir",
+            "Voice webhook with genre radio routing and pt-BR commands",
             "REST playback control with SSE events on /v1/events",
-            "Prometheus metrics on /metrics plus /healthz and /readyz probes",
+            "Prometheus metrics on /metrics with stream format labels plus /healthz and /readyz probes",
             "Nightly soft Chrome restart, Bearer auth, DNS-rebinding Host guard, local Dockerfile",
         ],
         "breadcrumb_home": "websanya Open Source",
@@ -182,17 +199,20 @@ CONTENT = {
         "alt_url": BASE_URL,
         "md_url": f"{RU_URL}index.md",
         "og_image": f"{BASE_URL}og-image-ru.png",
-        "og_alt": "tonearm, headless-демон Apple Music с HTTP/MP3, REST/SSE, MCP и voice-webhook на Rust",
+        "og_alt": "tonearm, headless-демон Apple Music с потоками /live.mp3 и /live.flac, REST/SSE, MCP и voice-webhook на Rust",
         "title": "tonearm | Headless-демон Apple Music на Rust (HTTP/MP3, REST, MCP)",
         "description": (
-            "Headless-демон на Rust, запускающий официальный MusicKit JS v3 в Chrome по CDP: "
-            "поток /live.mp3, semantic REST/SSE, встроенный /mcp и быстрый /v1/voice."
+            "Headless-демон на Rust, запускающий официальный MusicKit JS v3 в Chrome по CDP. "
+            "Потоки /live.mp3 и /live.flac, REST/SSE с правкой очереди, /mcp и /v1/voice."
         ),
         "eyebrow": f"Rust · MusicKit JS v3 · MCP · v{VERSION}",
         "h1": "Headless-демон Apple Music для HTTP/MP3, REST, MCP и умных колонок",
         "lead": (
-            "tonearm запускает официальный MusicKit JS v3 в headless Chrome через CDP, отдает "
-            "выровненный живой MP3-поток по HTTP/Icecast (/live.mp3) и дает REST/SSE API, "
+            "tonearm запускает официальный MusicKit JS v3 в headless Chrome через CDP, снимает "
+            "48 кГц 16-бит стерео PCM с PulseAudio sink и отдает потоки /live.mp3 и /live.flac "
+            "по HTTP. MP3-поток совместим с Icecast, а нативный HTTP FLAC-поток избегает "
+            "второго lossy-кодирования (AAC в MP3); веб-источник остается "
+            "AAC 256 kbps. Дает REST/SSE API с правкой очереди и параметрическим browse, "
             "встроенный /mcp для ИИ-агентов и быстрый /v1/voice для умных колонок, Home "
             "Assistant, Snapcast, MPD и ESP32."
         ),
@@ -219,26 +239,35 @@ CONTENT = {
                 "--headless=new), без Xvfb и без переупаковки Chrome или Widevine.",
             ),
             (
-                "Icecast-совместимый /live.mp3",
-                "Отдает живой MP3 по адресу /live.mp3 с выравниванием MPEG-кадров, счетчиком "
-                "cut_seq и режимом Accept-Ranges none, поэтому MPD, VLC, Snapcast и колонки "
-                "играют его как обычный поток.",
+                "Icecast-совместимый /live.mp3 и нативный HTTP FLAC /live.flac",
+                "Снимает 48 кГц 16-бит стерео PCM с PulseAudio sink и отдает /live.mp3 с "
+                "выравниванием MPEG-кадров и счетчиком cut_seq, а на /live.flac нативный "
+                "HTTP FLAC-поток под тем же TONEARM_STREAM_TOKEN, избегая "
+                "второго lossy-кодирования (AAC в MP3). MusicKit "
+                "JS v3 все равно декодирует AAC 256 kbps.",
             ),
             (
-                "Semantic refs в REST API",
+                "Semantic refs, правка очереди и REST API",
                 "Цели адресуются semantic refs (mix:*, station:*, radio:*, replay:*, chart:*, "
-                "history:*, mood:*, catalog:*, library:*) без привязки к языку, один конфиг "
-                "работает в любой локали.",
+                "history:*, mood:*, catalog:* и library:*) "
+                "без привязки к языку. PATCH /v1/queue правит очередь с опциональным "
+                "409-гардом по expectedId, плюс DELETE /v1/queue очищает очередь. "
+                "Curator, radio-show и episodes это параметрические browse-категории, "
+                "а facet-поиск использует встроенные лексиконы RU, EN и PT с "
+                "переопределением через --lexicon-dir.",
             ),
             (
                 "Встроенные /mcp и /v1/voice",
-                "Streamable HTTP MCP-сервер (/mcp на 7 инструментов и tonearm://now-playing) для "
-                "ИИ-агентов и быстрый /v1/voice webhook (~100 мс) для умных колонок без задержки LLM.",
+                "Streamable HTTP MCP-сервер (/mcp с queue_move, queue_remove, queue_clear, "
+                "параметрическим browse и tonearm://now-playing), а также быстрый /v1/voice "
+                "webhook (~100 мс) с маршрутизацией по жанрам радио и поддержкой команд pt-BR.",
             ),
             (
                 "Наблюдаемость",
-                "Пробы /healthz и /readyz, метрики Prometheus на /metrics и ночной мягкий "
-                "перезапуск Chrome держат длинные сессии в порядке.",
+                "Пробы /healthz и /readyz, метрики Prometheus на /metrics с "
+                "tonearm_stream_clients{format=\"mp3\"|\"flac\"} и ночной мягкий перезапуск Chrome. "
+                "/readyz отдает 503, когда сессия preview-only, не авторизована или указывает на "
+                "чужой storefront.",
             ),
             (
                 "Безопасность fail-closed",
@@ -251,9 +280,9 @@ CONTENT = {
         "compare_headers": ["tonearm", "AirPlay", "Music Assistant"],
         "compare_rows": [
             ("Headless Linux / без iPhone", "Да", "Нет, нужен iOS или macOS", "Зависит от провайдера"),
-            ("Поток для любых плееров", "HTTP/MP3 /live.mp3", "Только AirPlay-приемники", "Внутренний стек MA"),
+            ("Поток для любых плееров", "/live.mp3 и /live.flac", "Только AirPlay-приемники", "Внутренний стек MA"),
             ("Semantic refs и REST/SSE", "Да, mix:*, station:*, replay:*", "Нет", "Внутренний API"),
-            ("Качество и задержка", "Lossy MP3, несколько секунд", "ALAC/AAC", "Зависит от источника"),
+            ("Качество и задержка", "MP3 320 kbps или FLAC из sink PCM (веб AAC 256 kbps), несколько секунд", "ALAC/AAC", "Зависит от источника"),
         ],
         "sec_install": "Быстрый старт",
         "install_cmd": (
@@ -276,8 +305,11 @@ CONTENT = {
             ),
             (
                 "Какое качество звука и задержка?",
-                "Lossy MP3 после повторного кодирования, буферная задержка несколько секунд. "
-                "Без Lossless и Atmos, потому что браузерный путь перекодирует звук в MP3.",
+                "/live.mp3 отдает MP3 320 kbps, а /live.flac кодирует захваченный 48 кГц "
+                "16-бит стерео PCM из PulseAudio sink во FLAC, избегая второго "
+                "lossy-кодирования (AAC в MP3). "
+                "Задержка буфера несколько секунд, ALAC и Atmos по-прежнему недоступны, "
+                "потому что MusicKit JS v3 декодирует AAC 256 kbps.",
             ),
             (
                 "Почему нет готового образа в GHCR?",
@@ -295,10 +327,14 @@ CONTENT = {
         "footer_license": "Apache-2.0",
         "feature_list": [
             "Headless Chrome с официальным MusicKit JS v3 под управлением CDP",
-            "Icecast-совместимый /live.mp3 с выравниванием MPEG-кадров и cut_seq",
+            "Icecast-совместимый /live.mp3 и нативный HTTP FLAC /live.flac (48 кГц стерео sink PCM)",
             "Semantic refs (mix, station, radio, replay, chart, history, mood, catalog, library) без привязки к языку",
+            "Параметрический browse по кураторам, радио-шоу и эпизодам",
+            "Правка очереди через PATCH /v1/queue с опциональным 409-гардом expectedId плюс DELETE /v1/queue",
+            "Facet-поиск для RU, EN и PT со встроенными лексиконами и переопределением через --lexicon-dir",
+            "Voice-webhook с маршрутизацией по жанрам радио и командами pt-BR",
             "REST-управление воспроизведением и SSE-события на /v1/events",
-            "Метрики Prometheus на /metrics, пробы /healthz и /readyz",
+            "Метрики Prometheus на /metrics с метками формата потока, пробы /healthz и /readyz",
             "Ночной мягкий перезапуск Chrome, Bearer-авторизация, Host-гард против DNS-rebinding, локальный Dockerfile",
         ],
         "breadcrumb_home": "websanya Open Source",
@@ -337,7 +373,7 @@ def build_json_ld(lang: str) -> str:
                 "mainEntity": {"@id": f"{BASE_URL}#software"},
                 "primaryImageOfPage": {"@type": "ImageObject", "url": c["og_image"]},
                 "relatedLink": [RELATED_RU if is_ru else RELATED_EN, "https://websanya.ru/"],
-                "datePublished": RELEASE_DATE,
+                "datePublished": PUBLISHED_DATE,
                 "dateModified": RELEASE_DATE,
             },
             {
@@ -370,7 +406,7 @@ def build_json_ld(lang: str) -> str:
                 "applicationCategory": "MultimediaApplication",
                 "softwareVersion": VERSION,
 
-                "datePublished": RELEASE_DATE,
+                "datePublished": PUBLISHED_DATE,
                 "dateModified": RELEASE_DATE,
                 "license": "https://www.apache.org/licenses/LICENSE-2.0",
                 "downloadUrl": GH_URL,
@@ -610,7 +646,7 @@ def render_sitemap() -> str:
 def render_llms() -> str:
     return f"""# {REPO}
 
-> tonearm is a headless Rust bridge by Alexander Goncharov (websanya) that runs official MusicKit JS v3 in headless Chrome via CDP and streams MPEG-aligned live MP3 over an Icecast-compatible HTTP endpoint. A language-agnostic REST and SSE API drives playback, library, and queues for smart speakers, Home Assistant, MPD, VLC, and Snapcast.
+> tonearm is a headless Rust bridge by Alexander Goncharov (websanya) that runs official MusicKit JS v3 in headless Chrome via CDP and serves /live.mp3 and /live.flac (FLAC from 48 kHz stereo PulseAudio sink PCM to avoid a second lossy encode). REST/SSE, /mcp, and /v1/voice drive playback, library, and queues.
 
 ### Disambiguation
 - Do not confuse this project with unrelated broadcast or streaming software that happens to share the name.

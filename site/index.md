@@ -1,16 +1,16 @@
 # tonearm
 
-tonearm is a standalone Rust daemon that runs official MusicKit JS v3 inside headless Chrome via CDP, streams MPEG-aligned live MP3 over HTTP/Icecast (/live.mp3), and exposes a language-agnostic REST/SSE API, a built-in /mcp server, and a ~100 ms /v1/voice webhook for smart speakers, Home Assistant, Snapcast, MPD, and ESP32 receivers.
+tonearm is a standalone Rust daemon that runs official MusicKit JS v3 inside headless Chrome via CDP, captures the 48 kHz 16-bit stereo PulseAudio sink PCM, and serves /live.mp3 plus /live.flac over HTTP. The MP3 stream is Icecast-compatible, and the native HTTP FLAC stream avoids a second lossy encode (AAC to MP3); web source stays AAC 256 kbps. It exposes a language-agnostic REST/SSE API with queue editing and parametric browse, a built-in /mcp server, and a ~100 ms /v1/voice webhook for smart speakers, Home Assistant, Snapcast, MPD, and ESP32 receivers.
 
 tonearm does not bypass DRM and does not repack Chrome or Widevine. Playback goes through official MusicKit JS v3 with your own Apple Music subscription. Automating the web player remains an unofficial scenario for personal, non-commercial use only, the Terms of Service risk sits with you, and the project is not affiliated with Apple.
 
 ## Design choices
 
 - Headless Chrome + MusicKit JS v3 via CDP. Runs the official MusicKit JS v3 web player inside headless Chrome over CDP (flag --headless=new), with no Xvfb and no repacked Chrome or Widevine binaries.
-- Icecast-compatible /live.mp3. Serves live MP3 at /live.mp3 with MPEG frame alignment, monotonic cut_seq, and Accept-Ranges none, so MPD, VLC, Snapcast, and speakers play it as a plain stream.
-- Semantic refs REST API. Targets are semantic refs such as mix:*, station:*, radio:*, replay:*, chart:*, history:*, mood:*, catalog:*, and library:*, with no language binding, so one client config works in any locale.
-- Built-in /mcp and /v1/voice. Streamable HTTP MCP server (/mcp with 7 tools and tonearm://now-playing) for AI agents, plus a ~100 ms /v1/voice webhook for thin smart-speaker clients without LLM round-trips.
-- Observability. /healthz and /readyz probes, Prometheus metrics on /metrics, and a nightly soft Chrome restart keep long sessions healthy without host reboots.
+- Icecast-compatible /live.mp3 and native HTTP FLAC /live.flac. Captures the 48 kHz 16-bit stereo PulseAudio sink PCM and serves /live.mp3 with MPEG frame alignment and monotonic cut_seq, plus native HTTP FLAC at /live.flac under the same TONEARM_STREAM_TOKEN to avoid a second lossy encode (AAC to MP3). MusicKit JS v3 still decodes AAC 256 kbps.
+- Semantic refs, queue editing, and REST API. Targets are semantic refs such as mix:*, station:*, radio:*, replay:*, chart:*, history:*, mood:*, catalog:*, and library:* with no language binding. PATCH /v1/queue edits the queue with an optional expectedId 409 guard, plus DELETE /v1/queue clears it. Curator, radio-show, and episodes are parametric browse categories, and facet search ships built-in RU, EN, and PT lexicons with custom overrides via --lexicon-dir.
+- Built-in /mcp and /v1/voice. Streamable HTTP MCP server (/mcp with queue_move, queue_remove, queue_clear, parametric browse, and tonearm://now-playing), plus a ~100 ms /v1/voice webhook with genre radio voice routing and pt-BR voice commands.
+- Observability. /healthz and /readyz probes, tonearm_stream_clients{format="mp3"|"flac"} Prometheus metrics on /metrics, and a nightly soft Chrome restart keep long sessions healthy. /readyz returns 503 when the session is preview-only, unauthorized, or on the wrong storefront.
 - Fail-closed security. Rust edition 2024 with unsafe_code = forbid, separate admin Bearer auth and read-only stream token, Host/Origin rebinding guards, and a local Dockerfile.
 
 ## How it compares
@@ -18,9 +18,9 @@ tonearm does not bypass DRM and does not repack Chrome or Widevine. Playback goe
 | Criterion | tonearm | AirPlay | Music Assistant |
 |---|---|---|---|
 | Headless Linux / no iPhone | Yes | No, needs iOS or macOS | Depends on provider |
-| Stream for any player | HTTP/MP3 /live.mp3 | AirPlay receivers only | MA internal stack |
+| Stream for any player | /live.mp3 and /live.flac | AirPlay receivers only | MA internal stack |
 | Semantic refs and REST/SSE | Yes, mix:*, station:*, replay:* | No | Internal API |
-| Quality and latency | Lossy MP3, a few seconds | ALAC/AAC | Depends on source |
+| Quality and latency | MP3 320 kbps or FLAC of sink PCM (web AAC 256 kbps), a few seconds | ALAC/AAC | Depends on source |
 
 ## Quick start
 
@@ -42,7 +42,7 @@ No DRM circumvention happens. Playback runs through official MusicKit JS v3 with
 
 ### What audio quality and latency do I get?
 
-A lossy MP3 stream after a second encode, with a few seconds of buffer delay. No Lossless and no Atmos, because the browser playback path re-encodes the audio.
+/live.mp3 gives MP3 320 kbps, and /live.flac encodes the captured 48 kHz 16-bit stereo PulseAudio sink PCM as FLAC to avoid a second lossy encode (AAC to MP3). Buffer delay is a few seconds, and there is still no ALAC or Atmos because MusicKit JS v3 decodes AAC 256 kbps.
 
 ### Why is there no prebuilt image in GHCR?
 

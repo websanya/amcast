@@ -1,16 +1,16 @@
 # tonearm
 
-tonearm запускает официальный MusicKit JS v3 в headless Chrome через CDP, отдает выровненный живой MP3-поток по HTTP/Icecast (/live.mp3) и дает REST/SSE API, встроенный /mcp для ИИ-агентов и быстрый /v1/voice для умных колонок, Home Assistant, Snapcast, MPD и ESP32.
+tonearm запускает официальный MusicKit JS v3 в headless Chrome через CDP, снимает 48 кГц 16-бит стерео PCM с PulseAudio sink и отдает потоки /live.mp3 и /live.flac по HTTP. MP3-поток совместим с Icecast, а нативный HTTP FLAC-поток избегает второго lossy-кодирования (AAC в MP3); веб-источник остается AAC 256 kbps. Дает REST/SSE API с правкой очереди и параметрическим browse, встроенный /mcp для ИИ-агентов и быстрый /v1/voice для умных колонок, Home Assistant, Snapcast, MPD и ESP32.
 
 tonearm не обходит DRM и не переупаковывает Chrome или Widevine. Воспроизведение идет через официальный MusicKit с вашей подпиской, а автоматизация веб-плеера остается неофициальным сценарием только для личного некоммерческого использования. Риск по условиям использования Apple Music на вас, проект не связан с Apple.
 
 ## Архитектурные решения
 
 - Headless Chrome + MusicKit JS v3 через CDP. Запускает официальный MusicKit JS v3 в headless Chrome по CDP (флаг --headless=new), без Xvfb и без переупаковки Chrome или Widevine.
-- Icecast-совместимый /live.mp3. Отдает живой MP3 по адресу /live.mp3 с выравниванием MPEG-кадров, счетчиком cut_seq и режимом Accept-Ranges none, поэтому MPD, VLC, Snapcast и колонки играют его как обычный поток.
-- Semantic refs в REST API. Цели адресуются semantic refs (mix:*, station:*, radio:*, replay:*, chart:*, history:*, mood:*, catalog:*, library:*) без привязки к языку, один конфиг работает в любой локали.
-- Встроенные /mcp и /v1/voice. Streamable HTTP MCP-сервер (/mcp на 7 инструментов и tonearm://now-playing) для ИИ-агентов и быстрый /v1/voice webhook (~100 мс) для умных колонок без задержки LLM.
-- Наблюдаемость. Пробы /healthz и /readyz, метрики Prometheus на /metrics и ночной мягкий перезапуск Chrome держат длинные сессии в порядке.
+- Icecast-совместимый /live.mp3 и нативный HTTP FLAC /live.flac. Снимает 48 кГц 16-бит стерео PCM с PulseAudio sink и отдает /live.mp3 с выравниванием MPEG-кадров и счетчиком cut_seq, а на /live.flac нативный HTTP FLAC-поток под тем же TONEARM_STREAM_TOKEN, избегая второго lossy-кодирования (AAC в MP3). MusicKit JS v3 все равно декодирует AAC 256 kbps.
+- Semantic refs, правка очереди и REST API. Цели адресуются semantic refs (mix:*, station:*, radio:*, replay:*, chart:*, history:*, mood:*, catalog:* и library:*) без привязки к языку. PATCH /v1/queue правит очередь с опциональным 409-гардом по expectedId, плюс DELETE /v1/queue очищает очередь. Curator, radio-show и episodes это параметрические browse-категории, а facet-поиск использует встроенные лексиконы RU, EN и PT с переопределением через --lexicon-dir.
+- Встроенные /mcp и /v1/voice. Streamable HTTP MCP-сервер (/mcp с queue_move, queue_remove, queue_clear, параметрическим browse и tonearm://now-playing), а также быстрый /v1/voice webhook (~100 мс) с маршрутизацией по жанрам радио и поддержкой команд pt-BR.
+- Наблюдаемость. Пробы /healthz и /readyz, метрики Prometheus на /metrics с tonearm_stream_clients{format="mp3"|"flac"} и ночной мягкий перезапуск Chrome. /readyz отдает 503, когда сессия preview-only, не авторизована или указывает на чужой storefront.
 - Безопасность fail-closed. Rust edition 2024 с unsafe_code = forbid, раздельные admin Bearer и read-only stream-токен, защита Host/Origin от DNS-rebinding и локальный Dockerfile.
 
 ## Сравнение
@@ -18,9 +18,9 @@ tonearm не обходит DRM и не переупаковывает Chrome и
 | Критерий | tonearm | AirPlay | Music Assistant |
 |---|---|---|---|
 | Headless Linux / без iPhone | Да | Нет, нужен iOS или macOS | Зависит от провайдера |
-| Поток для любых плееров | HTTP/MP3 /live.mp3 | Только AirPlay-приемники | Внутренний стек MA |
+| Поток для любых плееров | /live.mp3 и /live.flac | Только AirPlay-приемники | Внутренний стек MA |
 | Semantic refs и REST/SSE | Да, mix:*, station:*, replay:* | Нет | Внутренний API |
-| Качество и задержка | Lossy MP3, несколько секунд | ALAC/AAC | Зависит от источника |
+| Качество и задержка | MP3 320 kbps или FLAC из sink PCM (веб AAC 256 kbps), несколько секунд | ALAC/AAC | Зависит от источника |
 
 ## Быстрый старт
 
@@ -42,7 +42,7 @@ curl -X POST http://127.0.0.1:18102/v1/play \
 
 ### Какое качество звука и задержка?
 
-Lossy MP3 после повторного кодирования, буферная задержка несколько секунд. Без Lossless и Atmos, потому что браузерный путь перекодирует звук в MP3.
+/live.mp3 отдает MP3 320 kbps, а /live.flac кодирует захваченный 48 кГц 16-бит стерео PCM из PulseAudio sink во FLAC, избегая второго lossy-кодирования (AAC в MP3). Задержка буфера несколько секунд, ALAC и Atmos по-прежнему недоступны, потому что MusicKit JS v3 декодирует AAC 256 kbps.
 
 ### Почему нет готового образа в GHCR?
 
